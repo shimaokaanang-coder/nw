@@ -151,6 +151,7 @@ get_records() {
     api GET "/zones/$zone_id/dns_records?name=$domain&per_page=100" || return 1
     mapfile -t records < <(jq -r '.result[] | select(.type=="A" or .type=="AAAA" or .type=="CNAME")
         | "\(.id) \(.type) \(.content) \(.proxied)"' <<<"$RES")
+    records_json=$(jq -c '[.result[] | select(.type=="A" or .type=="AAAA" or .type=="CNAME")]' <<<"$RES")
 }
 
 create_record() {
@@ -330,6 +331,143 @@ test_ips() {
     echo "提示: 不通 可能是该 IP 被封，也可能是该 IP 未正确绑定或路由异常；偶发超时可再测一次。"
 }
 
+# 恢复被删除的记录。参数: zone_id 若干条记录JSON
+restore_records() {
+    local zid=$1 rec body
+    shift
+    for rec in "$@"; do
+        body=$(jq -c '{type,name,content,ttl,proxied:(.proxied//false)}' <<<"$rec")
+        if api POST "/zones/$zid/dns_records" "$body"; then
+            echo "  已恢复: $(jq -r '"\(.type) \(.name) \(.content)"' <<<"$rec")"
+        else
+            echo "  ${R}恢复失败，请手动在 Cloudflare 重新添加: $rec${N}"
+        fi
+    done
+}
+
+# ---------- 5. 删除域名并新增域名 ----------
+replace_domain() {
+    local domain new_ip type zone_id records=() records_json
+    local old_domain new_domain old_zone new_zone olds=() deleted=() proxied=false
+    local rec rid row rtype content skip_create=0 body found bad=0
+    need_tools || return 1
+    echo "说明: 只删除该域名在 Cloudflare 里的解析记录（A/AAAA/CNAME），不会删除整个站点，MX/TXT 等其他记录也不会动。"
+    input_domain "请输入要删除的域名（完整域名，如 www.example.com）" || return 1
+    old_domain=$domain
+
+    read -rp "请输入要新增的域名（直接回车 = 沿用 $old_domain）: " new_domain
+    new_domain=$(echo "$new_domain" | tr -d '[:space:]' | tr 'A-Z' 'a-z')
+    new_domain=${new_domain%.}
+    [[ -z $new_domain ]] && new_domain=$old_domain
+    [[ $new_domain =~ ^[^/?\&#:]+\.[^/?\&#:]+$ ]] || { err "域名格式不正确"; return 1; }
+
+    choose_ip || return 0
+    confirm "新增的记录是否开启小黄云代理？" && proxied=true
+    login || return 1
+
+    # 先把所有检查做完，再动手删除
+    domain=$old_domain
+    find_zone || return 1
+    old_zone=$zone_id
+    get_records || return 1
+    mapfile -t olds < <(jq -c '.[]' <<<"$records_json")
+    if (( ${#olds[@]} == 0 )); then
+        echo "在 Cloudflare 没有找到 $old_domain 的 A/AAAA/CNAME 记录，没有可删除的内容"
+        confirm "是否只新增 $new_domain ？" || return 0
+    fi
+
+    domain=$new_domain
+    find_zone || return 1
+    new_zone=$zone_id
+    if [[ $new_domain != "$old_domain" ]]; then
+        get_records || return 1
+        for row in "${records[@]}"; do
+            read -r _ rtype content _ <<<"$row"
+            if [[ $rtype == CNAME ]]; then
+                err "$new_domain 已有 CNAME 记录，不能新增 $type 记录，请换一个域名"; return 1
+            fi
+            [[ $rtype == "$type" && ${content,,} == "${new_ip,,}" ]] && skip_create=1
+        done
+        if (( !skip_create )) && printf '%s\n' "${records[@]}" | grep -q " $type "; then
+            echo "提示: $new_domain 已有 $type 记录，新增后会同时解析到多个 IP"
+        fi
+    fi
+    if (( ${#olds[@]} == 0 && skip_create )); then
+        echo "没有可删除的记录，且 $new_domain 已解析到 $new_ip，无需操作"; return 0
+    fi
+
+    echo
+    echo "即将执行:"
+    if (( ${#olds[@]} )); then
+        echo "  删除 $old_domain 的解析记录:"
+        for rec in "${olds[@]}"; do
+            echo "    - $(jq -r '"\(.type)  \(.content)  (代理: \(.proxied // false))"' <<<"$rec")"
+        done
+    fi
+    if (( skip_create )); then
+        echo "  新增 $new_domain -> $new_ip：已存在相同解析，不重复新增"
+    else
+        echo "  新增 $new_domain -> ${G}${new_ip}${N}  ($type，代理: $proxied)"
+    fi
+    confirm "确认执行？" || { echo "已取消"; return 0; }
+
+    # 删除旧记录；任何一步失败都会把已删除的记录恢复回去
+    for rec in "${olds[@]}"; do
+        rid=$(jq -r '.id' <<<"$rec")
+        if api DELETE "/zones/$old_zone/dns_records/$rid"; then
+            deleted+=("$rec")
+            echo "已删除: $(jq -r '"\(.type) \(.name) \(.content)"' <<<"$rec")"
+        else
+            echo "${R}删除失败，正在恢复已删除的记录...${N}"
+            restore_records "$old_zone" "${deleted[@]}"
+            return 1
+        fi
+    done
+
+    if (( !skip_create )); then
+        body=$(jq -n --arg t "$type" --arg n "$new_domain" --arg c "$new_ip" --argjson p "$proxied" \
+            '{type:$t, name:$n, content:$c, ttl:1, proxied:$p}')
+        if ! api POST "/zones/$new_zone/dns_records" "$body"; then
+            echo "${R}新增失败，正在恢复已删除的记录...${N}"
+            restore_records "$old_zone" "${deleted[@]}"
+            return 1
+        fi
+        echo "已新增: $new_domain -> ${G}${new_ip}${N}"
+    fi
+
+    # 自查: 重新从 Cloudflare 读取，确认新记录存在、旧记录已删除
+    echo "正在自查..."
+    domain=$new_domain zone_id=$new_zone
+    get_records || bad=1
+    found=0
+    for row in "${records[@]}"; do
+        read -r _ rtype content _ <<<"$row"
+        [[ $rtype == "$type" && ${content,,} == "${new_ip,,}" ]] && found=1
+    done
+    if (( found )); then
+        echo "  [通过] $new_domain 已解析到 ${G}${new_ip}${N}"
+    else
+        echo "  ${R}[失败] 在 Cloudflare 没有查到 $new_domain -> $new_ip${N}"; bad=1
+    fi
+    if [[ $new_domain == "$old_domain" ]]; then
+        if (( ${#records[@]} == 1 )); then
+            echo "  [通过] $old_domain 的旧记录已清除，只剩新记录"
+        else
+            echo "  ${R}[失败] $old_domain 现有 ${#records[@]} 条记录，与预期的 1 条不符${N}"; bad=1
+        fi
+    else
+        domain=$old_domain zone_id=$old_zone
+        get_records || bad=1
+        if (( ${#records[@]} == 0 )); then
+            echo "  [通过] $old_domain 的解析记录已删除"
+        else
+            echo "  ${R}[失败] $old_domain 仍有 ${#records[@]} 条解析记录${N}"; bad=1
+        fi
+    fi
+    if (( bad )); then err "自查未全部通过，请到 Cloudflare 后台核对"; return 1; fi
+    echo "${G}全部完成${N}"
+}
+
 # ---------- 主菜单 ----------
 while true; do
     load_ips
@@ -340,14 +478,16 @@ while true; do
     echo "2. 新增域名解析"
     echo "3. 更改域名解析"
     echo "4. 测试服务器IP连通性"
+    echo "5. 删除域名并新增域名"
     echo "0. 退出"
-    read -rp "请选择 [0-4]: " choice || exit 0
+    read -rp "请选择 [0-5]: " choice || exit 0
     echo
     case $choice in
         1) enable_bbr ;;
         2) add_record ;;
         3) change_record ;;
         4) test_ips ;;
+        5) replace_domain ;;
         0) exit 0 ;;
         *) echo "输入无效，请重新选择"; continue ;;
     esac
