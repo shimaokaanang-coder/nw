@@ -162,6 +162,182 @@ create_record() {
         '{type:$t, name:$n, content:$c, ttl:1, proxied:$p}')
     api POST "/zones/$zone_id/dns_records" "$body" || return 1
     echo "新增成功: $domain -> ${G}${new_ip}${N} （代理: $proxied）"
+    post_setup "$domain" "$new_ip" "$type"
+}
+
+# ---------- 出口 IP ----------
+# 参数: IPv4。写入 /usr/local/sbin/set-src-ip.sh 和 systemd 服务，开机自动生效
+set_src_ip() {
+    local ip=$1 script=/usr/local/sbin/set-src-ip.sh svc=/etc/systemd/system/set-src-ip.service
+    [[ $EUID -eq 0 ]] || { err "设置出口 IP 需要 root 权限"; return 1; }
+    command -v systemctl >/dev/null || { err "未找到 systemctl，无法设置开机自动生效"; return 1; }
+    command -v curl >/dev/null || { err "请先安装 curl"; return 1; }
+
+    cat > "$script" <<'EOF'
+#!/bin/bash
+IP=__SRC_IP__
+ip -4 addr show | grep -qw "inet $IP" || { echo "本机没有 $IP"; exit 1; }
+R=$(ip -4 route show default | head -n1 | sed -E 's/ src [0-9.]+//')
+[ -n "$R" ] || { echo "找不到默认路由"; exit 1; }
+ip route replace $R src $IP || exit 1
+if curl -4 -fs -m 10 https://api.ipify.org | grep -qx "$IP"; then
+  echo "出站IP已改为 $IP"
+else
+  ip route replace $R
+  echo "$IP 不通，已撤销指定"; exit 1
+fi
+EOF
+    sed -i "s/__SRC_IP__/$ip/" "$script"
+    chmod +x "$script"
+
+    cat > "$svc" <<'EOF'
+[Unit]
+Description=Set outbound IPv4
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/set-src-ip.sh
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable set-src-ip >/dev/null 2>&1
+    if ! systemctl restart set-src-ip; then
+        systemctl disable --now set-src-ip >/dev/null 2>&1   # 失败时不要一直重试
+        systemctl status set-src-ip --no-pager
+        err "出口 IP 设置失败（已撤销，未启用开机自启）。请确认 $ip 已绑定在网卡上且能访问外网"
+        return 1
+    fi
+    systemctl status set-src-ip --no-pager
+    echo "当前出口 IP: $(curl -4 -s -m 10 https://api.ipify.org)"
+}
+
+# ---------- SSL 证书 ----------
+CERT_DIR=/root/ygkkkca
+
+# 复核证书：文件存在、域名匹配、私钥匹配、有效期、自动续签
+verify_cert() {
+    local d=$1 crt=$CERT_DIR/cert.crt key=$CERT_DIR/private.key bad=0 conf
+    echo "正在复核证书..."
+    if [[ -s $crt && -s $key ]]; then
+        echo "  [通过] $crt 和 $key 已生成"
+    else
+        echo "  ${R}[失败] 证书文件缺失或为空${N}"; return 1
+    fi
+    if command -v openssl >/dev/null; then
+        if openssl x509 -in "$crt" -noout -checkhost "$d" 2>/dev/null | grep -q 'does match'; then
+            echo "  [通过] 证书域名匹配 $d"
+        else
+            echo "  ${R}[失败] 证书域名与 $d 不匹配${N}"; bad=1
+        fi
+        if [[ $(openssl x509 -in "$crt" -noout -pubkey 2>/dev/null) == "$(openssl pkey -in "$key" -pubout 2>/dev/null)" ]]; then
+            echo "  [通过] 私钥与证书匹配"
+        else
+            echo "  ${R}[失败] 私钥与证书不匹配${N}"; bad=1
+        fi
+        if openssl x509 -in "$crt" -noout -checkend 0 >/dev/null; then
+            echo "  [通过] $(openssl x509 -in "$crt" -noout -enddate)"
+        else
+            echo "  ${R}[失败] 证书已过期${N}"; bad=1
+        fi
+    else
+        echo "  未安装 openssl，跳过域名/私钥/有效期检查"
+    fi
+    conf=$HOME/.acme.sh/${d}_ecc/${d}.conf
+    if grep -q "$crt" "$conf" 2>/dev/null; then
+        echo "  [通过] acme.sh 续签后会自动覆盖到 $CERT_DIR"
+    else
+        echo "  ${R}[失败] acme.sh 未记录安装路径，续签后不会更新 $CERT_DIR${N}"; bad=1
+    fi
+    if crontab -l 2>/dev/null | grep -q 'acme\.sh.*--cron'; then
+        echo "  [通过] 已有自动续签定时任务"
+    else
+        echo "  ${R}[失败] 没有找到 acme.sh 的定时续签任务${N}"; bad=1
+    fi
+    (( !bad ))
+}
+
+# 参数: 域名。使用 Cloudflare DNS 验证（不占用 80 端口，开了小黄云也可用）
+issue_cert() {
+    local d=$1 acme rc
+    export HOME=/root
+    acme=$HOME/.acme.sh/acme.sh
+    [[ $EUID -eq 0 ]] || { err "申请证书需要 root 权限"; return 1; }
+    need_tools || return 1
+    login || return 1
+
+    # 定时任务依赖 crontab
+    if ! command -v crontab >/dev/null; then
+        echo "正在安装 cron ..."
+        if command -v apt-get >/dev/null; then apt-get update -qq; apt-get install -y -qq cron
+        elif command -v dnf >/dev/null; then dnf install -y -q cronie
+        elif command -v yum >/dev/null; then yum install -y -q cronie
+        fi
+        systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1
+        command -v crontab >/dev/null || { err "未找到 crontab，无法设置自动续签，请先安装 cron"; return 1; }
+    fi
+
+    if [[ ! -x $acme ]]; then
+        echo "正在安装 acme.sh ..."
+        curl -fsSL --max-time 60 https://get.acme.sh | sh -s email="$EMAIL" >/dev/null 2>&1
+        [[ -x $acme ]] || { err "acme.sh 安装失败，请检查网络（需能访问 get.acme.sh）"; return 1; }
+    fi
+    "$acme" --upgrade --auto-upgrade >/dev/null 2>&1
+    "$acme" --install-cronjob >/dev/null 2>&1
+
+    echo "正在为 ${G}${d}${N} 申请证书（Let's Encrypt，ECC，DNS 验证，约需 1-2 分钟）..."
+    CF_Email=$EMAIL CF_Key=$KEY "$acme" --issue --dns dns_cf -d "$d" -k ec-256 --server letsencrypt
+    rc=$?
+    if (( rc == 2 )); then
+        echo "该域名已有未到期的证书，直接使用现有证书"   # acme.sh 返回 2 = 跳过，不重复申请
+    elif (( rc != 0 )); then
+        err "证书申请失败（上面是 acme.sh 的输出）"; return 1
+    fi
+
+    # 其他域名之前如果也指向这个目录，去掉它们的安装路径，避免它们续签时把本域名的证书覆盖掉
+    local f
+    for f in "$HOME"/.acme.sh/*/*.conf; do
+        [[ -f $f && $f != */"${d}_ecc"/* && $f != */"$d"/* ]] || continue
+        if grep -q "$CERT_DIR/" "$f"; then
+            sed -i '/^Le_Real\(Cert\|Key\|CACert\|FullChain\)Path=/d;/^Le_ReloadCmd=/d' "$f"
+            echo "已取消旧域名 $(basename "$f" .conf) 对 $CERT_DIR 的自动覆盖"
+        fi
+    done
+
+    mkdir -p "$CERT_DIR"
+    "$acme" --install-cert -d "$d" --ecc \
+        --key-file "$CERT_DIR/private.key" \
+        --fullchain-file "$CERT_DIR/cert.crt" \
+        --reloadcmd "chmod 600 $CERT_DIR/private.key" || { err "证书安装到 $CERT_DIR 失败"; return 1; }
+    chmod 600 "$CERT_DIR/private.key"
+
+    verify_cert "$d" || { err "证书复核未全部通过，请检查上面的输出"; return 1; }
+    echo "${G}证书已保存并开启自动续签（每天检查，到期前自动更新）${N}"
+    echo "  私钥: $CERT_DIR/private.key"
+    echo "  证书: $CERT_DIR/cert.crt"
+    echo "提示: acme.sh 为了自动续签，会把 Cloudflare 凭据保存在 ~/.acme.sh/account.conf（仅 root 可读）。"
+    echo "提示: 续签后如需重启 nginx/xray 等服务，请自行在 --reloadcmd 里追加。"
+}
+
+# 域名解析完成（或已是目标状态）后: 询问出口 IP -> 询问证书。参数: 域名 IP 记录类型
+post_setup() {
+    local d=$1 ip=$2 t=$3
+    echo
+    if [[ $t == A ]]; then
+        confirm "是否将服务器出口 IP 设置为 $ip ？" && { set_src_ip "$ip"; }
+    else
+        echo "提示: 出口 IP 设置目前只支持 IPv4，所选为 IPv6，已跳过"
+    fi
+    echo
+    confirm "是否为 $d 生成 SSL 证书并开启自动续签？（会覆盖 $CERT_DIR 里已有的证书）" && { issue_cert "$d"; }
+    return 0
 }
 
 # ---------- 2. 新增解析 ----------
@@ -180,7 +356,8 @@ add_record() {
             err "该域名已有 CNAME 记录，不能再新增 $type 记录"; return 1
         fi
         if [[ ${content,,} == "${new_ip,,}" ]]; then
-            echo "该解析已经存在，无需新增"; return 0
+            echo "该解析已经存在，无需新增"
+            post_setup "$domain" "$new_ip" "$type"; return 0
         fi
     done
     if printf '%s\n' "${records[@]}" | grep -q " $type "; then
@@ -247,11 +424,15 @@ change_record() {
         [[ $n =~ ^[1-9][0-9]*$ ]] && (( n <= ${#rows[@]} )) || { err "序号无效"; return 1; }
     fi
     read -r record_id _ old_ip proxied <<<"${rows[$((n-1))]}"
-    [[ ${old_ip,,} == "${new_ip,,}" ]] && { echo "新旧 IP 相同，无需修改"; return 0; }
+    if [[ ${old_ip,,} == "${new_ip,,}" ]]; then
+        echo "新旧 IP 相同，无需修改"
+        post_setup "$domain" "$new_ip" "$type"; return 0
+    fi
     confirm "确认修改 $domain: $old_ip -> $new_ip ？" || { echo "已取消"; return 0; }
     body=$(jq -n --arg c "$new_ip" '{content:$c}')
     api PATCH "/zones/$zone_id/dns_records/$record_id" "$body" || return 1
     echo "修改成功: $domain -> ${G}${new_ip}${N} （代理状态不变: $proxied）"
+    post_setup "$domain" "$new_ip" "$type"
 }
 
 # ---------- 4. 测试服务器 IP 连通性 ----------
@@ -393,7 +574,8 @@ replace_domain() {
         fi
     fi
     if (( ${#olds[@]} == 0 && skip_create )); then
-        echo "没有可删除的记录，且 $new_domain 已解析到 $new_ip，无需操作"; return 0
+        echo "没有可删除的记录，且 $new_domain 已解析到 $new_ip，无需操作"
+        post_setup "$new_domain" "$new_ip" "$type"; return 0
     fi
 
     echo
@@ -466,6 +648,7 @@ replace_domain() {
     fi
     if (( bad )); then err "自查未全部通过，请到 Cloudflare 后台核对"; return 1; fi
     echo "${G}全部完成${N}"
+    post_setup "$new_domain" "$new_ip" "$type"
 }
 
 # ---------- 主菜单 ----------
