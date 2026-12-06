@@ -180,7 +180,7 @@ add_record() {
             err "该域名已有 CNAME 记录，不能再新增 $type 记录"; return 1
         fi
         if [[ ${content,,} == "${new_ip,,}" ]]; then
-            echo "该解析已经存在，无需新增"; return 0
+            echo "该解析已经存在，无需新增"; after_dns "$domain" "$new_ip"; return 0
         fi
     done
     if printf '%s\n' "${records[@]}" | grep -q " $type "; then
@@ -193,7 +193,7 @@ add_record() {
 # ---------- 3. 更改解析 ----------
 change_record() {
     local domain new_ip type zone_id records=() rows=() resolved=() matched="" r row n
-    local record_id old_ip proxied body
+    local record_id old_ip proxied body m
     need_tools || return 1
     input_domain "请输入要修改的域名" || return 1
 
@@ -212,7 +212,13 @@ change_record() {
     fi
     echo
     if [[ -n $matched ]]; then
-        confirm "域名解析为本机 IP ${G}${matched% }${N}，现在是否变更 IP？" || return 0
+        if ! confirm "域名解析为本机 IP ${G}${matched% }${N}，现在是否变更 IP？"; then
+            # 不变更解析: 仍可把出口 IP 设为当前解析的本机 IP，并继续证书、节点
+            m=${matched%% *}
+            echo "不变更解析，继续后续步骤（以当前解析的本机 IP $m 为准）"
+            after_dns "$domain" "$m"
+            return 0
+        fi
     else
         echo "解析结果不是本机 IP（开启了小黄云代理时也会这样）"
         confirm "是否仍要变更 IP？" || return 0
@@ -247,7 +253,7 @@ change_record() {
         [[ $n =~ ^[1-9][0-9]*$ ]] && (( n <= ${#rows[@]} )) || { err "序号无效"; return 1; }
     fi
     read -r record_id _ old_ip proxied <<<"${rows[$((n-1))]}"
-    [[ ${old_ip,,} == "${new_ip,,}" ]] && { echo "新旧 IP 相同，无需修改"; return 0; }
+    [[ ${old_ip,,} == "${new_ip,,}" ]] && { echo "新旧 IP 相同，无需修改"; after_dns "$domain" "$new_ip"; return 0; }
     confirm "确认修改 $domain: $old_ip -> $new_ip ？" || { echo "已取消"; return 0; }
     body=$(jq -n --arg c "$new_ip" '{content:$c}')
     api PATCH "/zones/$zone_id/dns_records/$record_id" "$body" || return 1
@@ -394,7 +400,7 @@ replace_domain() {
         fi
     fi
     if (( ${#olds[@]} == 0 && skip_create )); then
-        echo "没有可删除的记录，且 $new_domain 已解析到 $new_ip，无需操作"; return 0
+        echo "没有可删除的记录，且 $new_domain 已解析到 $new_ip，无需操作"; after_dns "$new_domain" "$new_ip"; return 0
     fi
 
     echo
@@ -675,17 +681,14 @@ after_dns() {
     if confirm "是否为 $d 申请 SSL 证书？（保存到 $CERT_DIR，自动续签，已有文件会被覆盖）"; then
         issue_cert "$d"
     fi
+    echo
+    if confirm "是否在 Xboard 新增节点？（复制节点 $XB_TEMPLATE_ID，节点域名用 $d）"; then
+        add_xboard_quick "$d"
+    fi
 }
 
-# ---------- 7. Xboard 添加服务器和节点 ----------
+# ---------- Xboard 公共函数 ----------
 XB_BASE="" XB_PATH="" XB_AUTH="" XB_RES=""
-
-# 带默认值的输入，结果存入 REPLY_VAL。参数: 提示 默认值
-ask() {
-    local v
-    read -rp "$1${2:+ [$2]}: " v || return 1
-    REPLY_VAL=${v:-$2}
-}
 
 # 调用 Xboard 后台接口，结果存入 XB_RES。参数: 方法 路径 [JSON]
 xb_call() {
@@ -718,18 +721,24 @@ xb_call() {
     return 0
 }
 
-# 登录 Xboard 后台（账号密码只在本次运行中使用，不写入文件）
+# 登录 Xboard 后台。输入一个字段: 后台地址!邮箱!密码（账号密码只在本次运行中使用，不写入文件）
 xb_login() {
     [[ -n $XB_AUTH ]] && return 0
-    local url email pass body auth admin
+    local s url rest email pass body auth admin
     echo
-    read -rp "请输入后台地址（含后台路径，如 https://panel.example.com/abcd1234）: " url
+    echo "请输入 后台地址!邮箱!密码 （用 ! 分隔，例如 https://panel.example.com/abcd1234!admin@example.com!密码）"
+    read -rsp "输入（不会显示）: " s
+    echo
+    s=${s%$'\r'}
+    [[ $s == *'!'*'!'* ]] || { err "格式不对，应为 后台地址!邮箱!密码"; return 1; }
+    url=${s%%!*}; rest=${s#*!}
+    email=${rest%%!*}; pass=${rest#*!}
+    url=$(echo "$url" | tr -d '[:space:]'); email=$(echo "$email" | tr -d '[:space:]')
     url=${url%%#*}
     [[ $url =~ ^(https?://[^/]+)/([^/?]+) ]] || { err "后台地址格式不对，需要包含后台路径，例如 https://panel.example.com/abcd1234"; return 1; }
+    [[ -n $email && -n $pass ]] || { err "邮箱和密码都不能为空"; return 1; }
     XB_BASE=${BASH_REMATCH[1]} XB_PATH=${BASH_REMATCH[2]}
-    read -rp "请输入管理员邮箱: " email
-    read -rsp "请输入管理员密码（输入时不显示）: " pass
-    echo
+    echo "后台: $XB_BASE/$XB_PATH   账号: $email"
     body=$(E="$email" P="$pass" jq -nc '{email:env.E, password:env.P}')
     if ! xb_call POST /api/v1/passport/auth/login "$body"; then XB_BASE="" XB_PATH=""; return 1; fi
     auth=$(jq -r '.data.auth_data // empty' <<<"$XB_RES")
@@ -745,182 +754,7 @@ xb_rollback_machine() {
     xb_call POST "$1/machine/drop" "$(jq -nc --argjson id "$2" '{id:$id}')" && echo "已删除服务器 ID $2"
 }
 
-add_xboard_node() {
-    local api2 nodes_json machines_json count tid tpl ttype mode mid="" mname="" mnotes="" mcmd=""
-    local name host port sport rate showv=0 pos="" ans h before after_json newids newid sortbody
-    local mcreated=0 bad=0 payload final_json
-    need_tools || return 1
-    xb_login || return 1
-    api2="/api/v2/$XB_PATH/server"
-
-    # 1. 读取现有节点和服务器
-    xb_call GET "$api2/manage/getNodes" || return 1
-    nodes_json=$(jq -c '.data // []' <<<"$XB_RES")
-    count=$(jq 'length' <<<"$nodes_json")
-    if (( count == 0 )); then
-        err "面板里还没有任何节点。请先在后台手动建一个节点作为模板，之后就可以用脚本复制了"; return 1
-    fi
-    echo
-    echo "面板里现有的节点（按排序）:"
-    jq -r 'sort_by(.sort // 0, .id)[] | "  ID \(.id)  排序 \(.sort // 0)  \(.type)  \(.name)  \(.host):\(.port)  倍率 \(.rate)  服务器 \(.machine_id // "无")"' <<<"$nodes_json"
-    xb_call GET "$api2/machine/fetch" || return 1
-    machines_json=$(jq -c '.data // []' <<<"$XB_RES")
-    echo
-    echo "面板里现有的服务器（机器）:"
-    if [[ $(jq 'length' <<<"$machines_json") == 0 ]]; then
-        echo "  （还没有）"
-    else
-        jq -r '.[] | "  ID \(.id)  \(.name)  节点数 \(.servers_count // 0)"' <<<"$machines_json"
-    fi
-
-    # 2. 选模板
-    echo
-    read -rp "请输入作为模板的节点 ID（复制它的协议和设置）: " tid
-    [[ $tid =~ ^[0-9]+$ ]] || { err "节点 ID 必须是数字"; return 1; }
-    tpl=$(jq -c --argjson id "$tid" '.[] | select(.id==$id)' <<<"$nodes_json")
-    [[ -n $tpl ]] || { err "没有 ID 为 $tid 的节点"; return 1; }
-    ttype=$(jq -r '.type' <<<"$tpl")
-    echo "模板: $(jq -r '"\(.name)（协议 \(.type)，\(.host):\(.port)）"' <<<"$tpl")"
-    echo "提示: 协议设置（密钥、证书、密码等）会原样复制，请确认模板适合新节点"
-
-    # 3. 服务器（机器）
-    echo
-    echo "服务器（机器）: 1) 新建一个  2) 选择已有的  3) 不绑定"
-    read -rp "请选择 [1-3]: " mode
-    case $mode in
-        1) read -rp "请输入新服务器的名称: " mname
-           [[ -n ${mname//[[:space:]]/} ]] || { err "服务器名称不能为空"; return 1; }
-           read -rp "备注（可留空）: " mnotes ;;
-        2) read -rp "请输入已有服务器的 ID: " mid
-           [[ $mid =~ ^[0-9]+$ ]] || { err "服务器 ID 必须是数字"; return 1; }
-           jq -e --argjson id "$mid" 'any(.[]; .id==$id)' >/dev/null <<<"$machines_json" \
-               || { err "没有 ID 为 $mid 的服务器"; return 1; } ;;
-        3) ;;
-        *) err "选择无效"; return 1 ;;
-    esac
-
-    # 4. 节点自定义信息
-    echo
-    read -rp "请输入新节点的名称: " name
-    [[ -n ${name//[[:space:]]/} ]] || { err "节点名称不能为空"; return 1; }
-    show_ips
-    read -rp "请输入节点地址（输入上面的 IP 序号，或直接输入域名/IP）: " h
-    if [[ $h =~ ^[0-9]+$ ]]; then
-        (( h >= 1 && h <= ${#IPS[@]} )) || { err "IP 序号超出范围"; return 1; }
-        host=${IPS[$((h-1))]}
-    else
-        host=$(echo "$h" | tr -d '[:space:]')
-    fi
-    [[ -n $host ]] || { err "节点地址不能为空"; return 1; }
-    ask "连接端口" "$(jq -r '.port' <<<"$tpl")" || return 1; port=$REPLY_VAL
-    ask "后端服务端口" "$(jq -r '.server_port' <<<"$tpl")" || return 1; sport=$REPLY_VAL
-    ask "倍率" "$(jq -r '.rate' <<<"$tpl")" || return 1; rate=$REPLY_VAL
-    [[ $port =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 )) || { err "连接端口必须是 1-65535 的数字"; return 1; }
-    [[ $sport =~ ^[0-9]+$ ]] && (( sport >= 1 && sport <= 65535 )) || { err "后端服务端口必须是 1-65535 的数字"; return 1; }
-    [[ $rate =~ ^[0-9]+(\.[0-9]+)?$ ]] || { err "倍率必须是数字"; return 1; }
-    confirm "是否立即显示给用户？（选 N 则先隐藏）" && showv=1
-
-    echo
-    echo "新节点的排序位置: 0) 不调整  1) 排在最前  2) 排在最后  3) 指定位置"
-    read -rp "请选择 [0-3]: " ans
-    case $ans in
-        0) ;;
-        1) pos=1 ;;
-        2) pos=$((count+1)) ;;
-        3) read -rp "请输入位置序号（1-$((count+1))）: " pos
-           [[ $pos =~ ^[0-9]+$ ]] && (( pos >= 1 && pos <= count+1 )) || { err "位置序号无效"; return 1; } ;;
-        *) err "选择无效"; return 1 ;;
-    esac
-
-    echo
-    echo "即将执行:"
-    [[ $mode == 1 ]] && echo "  新建服务器（机器）: $mname"
-    [[ $mode == 2 ]] && echo "  绑定已有服务器 ID: $mid"
-    echo "  新建节点: $name | 协议 $ttype | $host:$port | 后端端口 $sport | 倍率 $rate | $( (( showv )) && echo 立即显示 || echo 先隐藏 )"
-    [[ -n $pos ]] && echo "  排序: 放到第 $pos 位（会重新写入所有节点的排序值）"
-    confirm "确认执行？" || { echo "已取消"; return 0; }
-
-    # 5. 执行: 新建服务器 -> 新建节点 -> 找新节点 ID -> 排序
-    if [[ $mode == 1 ]]; then
-        xb_call POST "$api2/machine/save" "$(jq -nc --arg n "$mname" --arg o "$mnotes" '{name:$n} + (if $o=="" then {} else {notes:$o} end)')" || return 1
-        mid=$(jq -r '.data.id // empty' <<<"$XB_RES")
-        mcmd=$(jq -r '.data.install_command // empty' <<<"$XB_RES")
-        [[ $mid =~ ^[0-9]+$ ]] || { err "没能读取到新服务器的 ID，请到后台核对"; return 1; }
-        mcreated=1
-        echo "已新建服务器: ID $mid ($mname)"
-    fi
-
-    before=$(jq -c '[.[].id]' <<<"$nodes_json")
-    payload=$(jq -c --arg name "$name" --arg host "$host" --argjson port "$port" --argjson sport "$sport" \
-        --argjson rate "$rate" --argjson show "$showv" --argjson mid "${mid:-null}" '
-        {type, name:$name, show:$show, group_ids, route_ids, machine_id:$mid, enabled, host:$host, port:$port,
-         server_port:$sport, tags, excludes, ips, rate:$rate, rate_time_enable, rate_time_ranges,
-         custom_outbounds, custom_routes, cert_config, protocol_settings, transfer_enable}
-        | with_entries(select(.value != null))' <<<"$tpl")
-    if ! xb_call POST "$api2/manage/save" "$payload"; then
-        (( mcreated )) && xb_rollback_machine "$api2" "$mid"
-        return 1
-    fi
-
-    xb_call GET "$api2/manage/getNodes" || { err "创建后无法重新读取节点列表，请到后台核对"; return 1; }
-    after_json=$(jq -c '.data // []' <<<"$XB_RES")
-    newids=$(jq -c --argjson b "$before" '[.[].id] - $b' <<<"$after_json")
-    if [[ $(jq 'length' <<<"$newids") != 1 ]]; then
-        err "没有找到新建的节点（或同时多出了几个），请到后台核对"; return 1
-    fi
-    newid=$(jq -r '.[0]' <<<"$newids")
-    echo "已新建节点: ID $newid ($name)"
-
-    if [[ -n $pos ]]; then
-        sortbody=$(jq -c --argjson nid "$newid" --argjson pos "$pos" '
-            sort_by(.sort // 0, .id) | map(.id) | map(select(. != $nid)) as $ids
-            | ($ids[:($pos-1)] + [$nid] + $ids[($pos-1):])
-            | to_entries | map({id:.value, order:(.key+1)})' <<<"$after_json")
-        xb_call POST "$api2/manage/sort" "$sortbody" || { echo "${R}排序失败，节点已创建，请到后台手动调整位置${N}"; bad=1; }
-    fi
-
-    # 6. 自查: 重新读取，核对节点信息、服务器绑定、排序
-    echo "正在自查..."
-    if xb_call GET "$api2/manage/getNodes"; then
-        final_json=$(jq -c '.data // []' <<<"$XB_RES")
-        if jq -e --argjson id "$newid" --arg name "$name" --arg host "$host" --arg type "$ttype" \
-            --argjson port "$port" --argjson sport "$sport" --argjson rate "$rate" --argjson mid "${mid:-null}" '
-            .[] | select(.id==$id)
-            | (.name==$name and .host==$host and .type==$type
-               and ((.port|tostring)==($port|tostring)) and ((.server_port|tostring)==($sport|tostring))
-               and ((.rate|tonumber)==$rate) and (((.machine_id // 0)|tonumber)==(($mid // 0)|tonumber)))' \
-            >/dev/null <<<"$final_json"; then
-            echo "  [通过] 节点 $newid 的名称、协议、地址、端口、倍率${mid:+、服务器绑定}都与输入一致"
-        else
-            echo "  ${R}[失败] 节点 $newid 的信息与输入不一致，请到后台核对${N}"; bad=1
-        fi
-        if [[ -n $sortbody && $bad == 0 ]]; then
-            if jq -e --argjson s "$sortbody" '. as $n | all($s[]; . as $i | (($n[] | select(.id==$i.id) | .sort) == $i.order))' \
-                >/dev/null <<<"$final_json"; then
-                echo "  [通过] 排序已生效，新节点排在第 $pos 位"
-            else
-                echo "  ${R}[失败] 排序值与预期不一致，请到后台核对${N}"; bad=1
-            fi
-        fi
-    else
-        echo "  ${R}[失败] 无法重新读取节点列表${N}"; bad=1
-    fi
-    (( bad )) && { err "自查未全部通过，请到后台核对"; return 1; }
-    echo "${G}完成: 节点 ID $newid（$name）${N}"
-
-    # 7. 新建了服务器时，给出安装命令，可选在本机直接执行
-    if [[ -n $mcmd ]]; then
-        echo
-        echo "在要运行节点的服务器上执行这条命令安装并连接面板:"
-        echo "  $mcmd"
-        if confirm "是否在这台服务器上直接执行？"; then
-            [[ $EUID -eq 0 ]] && mcmd=${mcmd//sudo /}
-            bash -c "$mcmd"
-        fi
-    fi
-}
-
-# ---------- 8. Xboard 一键添加服务器和节点（复制模板节点） ----------
+# ---------- 7. Xboard 一键添加服务器和节点（复制模板节点） ----------
 XB_TEMPLATE_ID=${XB_TEMPLATE_ID:-292}   # 复制哪个节点（可用环境变量 XB_TEMPLATE_ID 临时改）
 XB_WAIT_SECS=${XB_WAIT_SECS:-60}        # 安装后等待面板收到连接的最长秒数
 XB_WAIT_STEP=${XB_WAIT_STEP:-5}
@@ -967,6 +801,7 @@ xb_wait_machine() {
 }
 
 add_xboard_quick() {
+    local pre_host=$1
     local api2 nodes_json tpl ttype mname node_name node_host mid mcmd cmd before after_json newids newid
     local payload final_json bad=0 rc seen_ok
     need_tools || return 1
@@ -989,7 +824,12 @@ add_xboard_quick() {
     [[ -n ${mname//[[:space:]]/} ]] || { err "服务器名称不能为空"; return 1; }
     read -rp "请输入新节点的名称: " node_name
     [[ -n ${node_name//[[:space:]]/} ]] || { err "节点名称不能为空"; return 1; }
-    read -rp "请输入节点域名: " node_host
+    if [[ -n $pre_host ]]; then
+        node_host=$pre_host
+        echo "节点域名: $node_host（沿用刚才设置解析的域名）"
+    else
+        read -rp "请输入节点域名: " node_host
+    fi
     node_host=$(echo "$node_host" | tr -d '[:space:]' | tr 'A-Z' 'a-z')
     node_host=${node_host%.}
     [[ $node_host =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ && $node_host == *.* ]] || { err "节点域名格式不正确"; return 1; }
@@ -1034,16 +874,17 @@ add_xboard_quick() {
         final_json=$(jq -c '.data // []' <<<"$XB_RES")
         if jq -e --argjson id "$newid" --argjson t "$tpl" --arg name "$node_name" --arg host "$node_host" --argjson mid "$mid" '
             .[] | select(.id==$id)
-            | (.name==$name and .host==$host and .type==$t.type and (.machine_id|tonumber)==$mid
+            | def b: if type=="boolean" then . elif type=="number" then (. != 0) else (. == "1" or . == "true") end;
+              (.name==$name and .host==$host and .type==$t.type and ((.machine_id // 0)|tonumber)==$mid
                and ((.port|tostring)==($t.port|tostring)) and ((.server_port|tostring)==($t.server_port|tostring))
-               and ((.rate|tonumber)==($t.rate|tonumber)) and ((.show|tonumber)==($t.show|tonumber)))' \
-            >/dev/null <<<"$final_json"; then
+               and ((.rate|tonumber)==($t.rate|tonumber)) and ((.show|b)==($t.show|b)))' \
+            >/dev/null 2>&1 <<<"$final_json"; then
             echo "  [通过] 节点 $newid: 名称、域名、服务器绑定正确，协议、端口、倍率、显示状态与模板一致"
         else
             echo "  ${R}[失败] 节点 $newid 的信息与预期不一致，请到后台核对${N}"; bad=1
         fi
         if jq -e --argjson id "$newid" --argjson t "$tpl" '.[] | select(.id==$id) | .protocol_settings == $t.protocol_settings and .group_ids == $t.group_ids' \
-            >/dev/null <<<"$final_json"; then
+            >/dev/null 2>&1 <<<"$final_json"; then
             echo "  [通过] 协议设置和权限组与模板完全一致"
         else
             echo "  [提示] 协议设置或权限组与模板有细微差别（面板可能做了规范化），请在后台看一眼"
@@ -1051,7 +892,13 @@ add_xboard_quick() {
     else
         echo "  ${R}[失败] 无法重新读取节点列表${N}"; bad=1
     fi
-    (( bad )) && { err "自查未全部通过，请到后台核对；没有执行安装"; return 1; }
+    if jq -e --argjson id "$newid" '.[] | select(.id==$id) | (.show==false or .show==0 or .show=="0")' >/dev/null 2>&1 <<<"$final_json"; then
+        echo "  [提示] 新节点当前是未启用（不显示）状态，和模板一致；需要时请到后台手动启用"
+    fi
+    if (( bad )); then
+        err "自查未全部通过，请到后台核对节点信息"
+        confirm "是否仍继续获取安装命令并安装 xboard-node？" || return 1
+    fi
 
     # 6. 获取安装命令（以面板当前返回为准，取不到就用创建服务器时返回的）
     if xb_call GET "$api2/machine/installCommand?id=$mid" 2>/dev/null; then
@@ -1102,10 +949,9 @@ while true; do
     echo "4. 测试服务器IP连通性"
     echo "5. 删除域名并新增域名"
     echo "6. 修改出口IP"
-    echo "7. Xboard 添加服务器和节点"
-    echo "8. Xboard 一键添加服务器和节点（复制节点 $XB_TEMPLATE_ID）"
+    echo "7. Xboard 一键添加服务器和节点（复制节点 $XB_TEMPLATE_ID）"
     echo "0. 退出"
-    read -rp "请选择 [0-8]: " choice || exit 0
+    read -rp "请选择 [0-7]: " choice || exit 0
     echo
     case $choice in
         1) enable_bbr ;;
@@ -1114,8 +960,7 @@ while true; do
         4) test_ips ;;
         5) replace_domain ;;
         6) change_outbound ;;
-        7) add_xboard_node ;;
-        8) add_xboard_quick ;;
+        7) add_xboard_quick ;;
         0) exit 0 ;;
         *) echo "输入无效，请重新选择"; continue ;;
     esac
