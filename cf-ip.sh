@@ -333,6 +333,7 @@ test_ips() {
             echo "域名格式不正确，已跳过"; cd=""
         fi
     fi
+    if [[ -n $cd ]] && ! saved_domain >/dev/null; then save_domain "$cd"; fi
     if [[ -n $cd ]]; then
         mapfile -t cres < <(resolve "$cd" A 1; resolve "$cd" AAAA 28)
         echo "当前域名: ${G}${cd}${N}"
