@@ -83,6 +83,27 @@ input_domain() {
     [[ $domain =~ ^[^/?\&#:]+\.[^/?\&#:]+$ ]] || err "域名格式不正确"
 }
 
+# ---------- 记录当前使用的域名（配置文件）----------
+DOMAIN_CONF=${DOMAIN_CONF:-/etc/cf-ip.conf}
+
+# 读取已记录的域名（不 source 配置文件，只取 DOMAIN= 这一行）
+saved_domain() {
+    local d
+    [[ -r $DOMAIN_CONF ]] || return 1
+    d=$(sed -n 's/^DOMAIN=//p' "$DOMAIN_CONF" | head -n1 | tr -d '[:space:]"'"'"'' | tr 'A-Z' 'a-z')
+    [[ $d =~ ^[^/?\&#:]+\.[^/?\&#:]+$ ]] || return 1
+    echo "$d"
+}
+
+save_domain() {
+    local d=$1 tmp
+    tmp=$(mktemp "${DOMAIN_CONF}.XXXXXX" 2>/dev/null) || { echo "${R}[警告] 无法写入配置文件 $DOMAIN_CONF，域名未记录${N}" >&2; return 1; }
+    printf '# cf-ip.sh 当前使用的域名（由脚本自动维护）\nDOMAIN=%s\n' "$d" > "$tmp" &&
+        chmod 644 "$tmp" && mv -f "$tmp" "$DOMAIN_CONF" || { rm -f "$tmp"; echo "${R}[警告] 写入配置文件失败，域名未记录${N}" >&2; return 1; }
+    [[ $(saved_domain) == "$d" ]] || { echo "${R}[警告] 配置文件自查失败${N}" >&2; return 1; }
+    echo "已记录当前域名: ${G}${d}${N}（$DOMAIN_CONF）"
+}
+
 resolve() {
     curl -sS --max-time 10 -H 'accept: application/dns-json' \
         "https://cloudflare-dns.com/dns-query?name=$1&type=$2" |
@@ -195,7 +216,12 @@ change_record() {
     local domain new_ip type zone_id records=() rows=() resolved=() matched="" r row n
     local record_id old_ip proxied body m
     need_tools || return 1
-    input_domain "请输入要修改的域名" || return 1
+    local sd
+    if sd=$(saved_domain) && confirm "当前记录的域名是 ${G}${sd}${N}，是否修改这个域名的解析？"; then
+        domain=$sd
+    else
+        input_domain "请输入要修改的域名" || return 1
+    fi
 
     mapfile -t resolved < <(resolve "$domain" A 1; resolve "$domain" AAAA 28)
     if (( ${#resolved[@]} == 0 )); then
@@ -297,6 +323,29 @@ test_ips() {
     # 系统当前默认的出口 IP（仅作标注）
     def4=$(ip -4 route get 114.114.114.114 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}')
 
+    # 当前域名（配置文件记录；没有记录时提醒输入一次，回车跳过）
+    local cd="" cres=() cr
+    if ! cd=$(saved_domain); then
+        cd=""
+        read -rp "未读取到记录的域名，请输入当前域名（直接回车跳过）: " cd || cd=""
+        cd=$(echo "$cd" | tr -d '[:space:]' | tr 'A-Z' 'a-z'); cd=${cd%.}
+        if [[ -n $cd && ! $cd =~ ^[^/?\&#:]+\.[^/?\&#:]+$ ]]; then
+            echo "域名格式不正确，已跳过"; cd=""
+        fi
+    fi
+    if [[ -n $cd ]]; then
+        mapfile -t cres < <(resolve "$cd" A 1; resolve "$cd" AAAA 28)
+        echo "当前域名: ${G}${cd}${N}"
+        if (( ${#cres[@]} == 0 )); then
+            echo "域名当前解析: （没有解析记录）"
+        else
+            for cr in "${cres[@]}"; do
+                if in_list "$cr" "${IPS[@]}"; then echo "域名当前解析: ${G}${cr}${N}  (本机 IP)"
+                else echo "域名当前解析: $cr  (不是本机 IP)"; fi
+            done
+        fi
+        echo
+    fi
     echo "正在测试各 IPv4 到三网节点的连通性（同时测试，最多约 10 秒）..."
     for i in "${!IPS[@]}"; do
         [[ ${IPS[$i]} == *:* ]] && continue
@@ -320,7 +369,7 @@ test_ips() {
             read -r status _ < "$tmp/$i.$j"
             [[ $status == ok ]] && okc=$((okc+1))
         done
-        echo "$((i+1)). ${NICS[$i]}  $ip  ${okc}/${total} 通$([[ $def4 == "$ip" ]] && echo '  (当前默认出口)')"
+        echo "$((i+1)). ${NICS[$i]}  $ip  ${okc}/${total} 通$([[ $def4 == "$ip" ]] && echo '  (当前默认出口)')$([[ -n $cd ]] && in_list "$ip" "${cres[@]}" && echo "  ${G}(${cd} 当前解析)${N}")"
         for j in "${!PROBES[@]}"; do
             read -r name _ <<<"${PROBES[$j]}"
             read -r status ms < "$tmp/$i.$j"
@@ -600,7 +649,7 @@ ensure_cron() {
 
 # 为域名申请 Let's Encrypt 证书（Cloudflare DNS 验证），保存到 $CERT_DIR 并自动续签。参数: 域名
 issue_cert() {
-    local d=$1 rc bad=0 dre end
+    local d=$1 rc bad=0 dre end alog
     [[ $EUID -eq 0 ]] || { err "申请证书需要 root 权限"; return 1; }
     command -v openssl >/dev/null || { err "请先安装 openssl"; return 1; }
     login || return 1
@@ -608,18 +657,37 @@ issue_cert() {
     if [[ ! -x $ACME_SH ]]; then
         echo "正在安装 acme.sh ..."
         ensure_cron || echo "警告: cron 未安装成功，自动续签可能不生效"
-        curl -fsSL https://get.acme.sh | sh -s email="$EMAIL" >/dev/null 2>&1
-        [[ -x $ACME_SH ]] || { err "acme.sh 安装失败（可能无法访问 get.acme.sh），请手动安装后重试"; return 1; }
+        if ! curl -fsSL --max-time 60 https://get.acme.sh | sh -s email="$EMAIL" >/tmp/acme-install.log 2>&1 || [[ ! -x $ACME_SH ]]; then
+            tail -n 8 /tmp/acme-install.log 2>/dev/null
+            err "acme.sh 安装失败（可能无法访问 get.acme.sh 或 GitHub），请检查网络后重试"; return 1
+        fi
     fi
 
     echo "正在向 Let's Encrypt 申请 $d 的证书（DNS 验证，约需 1~2 分钟）..."
-    CF_Email="$EMAIL" CF_Key="$KEY" "$ACME_SH" --issue --dns dns_cf -d "$d" -k ec-256 --server letsencrypt
-    rc=$?
+    alog=$(mktemp) || { err "无法创建临时文件"; return 1; }
+    CF_Email="$EMAIL" CF_Key="$KEY" "$ACME_SH" --issue --dns dns_cf -d "$d" -k ec-384 --server letsencrypt 2>&1 | tee "$alog"
+    rc=${PIPESTATUS[0]}
     if (( rc == 2 )); then
         echo "该域名已有未到期的证书，直接使用现有证书"
     elif (( rc != 0 )); then
-        err "证书申请失败（上面是 acme.sh 的输出），保存目录里的原文件没有改动"; return 1
+        err "证书申请失败，保存目录里的原文件没有改动。可能原因:"
+        if grep -qiE 'no longer recommended|really ?want to use' "$alog"; then
+            echo "  · acme.sh 不接受该密钥长度（新版要求 ec-384），请更新到最新版脚本"
+        elif grep -qiE 'rateLimited|too many (certificates|failed)|rate limit' "$alog"; then
+            echo "  · Let's Encrypt 频率限制：同一域名反复申请次数过多，请等待（通常 1 小时~7 天）后再试"
+        elif grep -qiE 'invalid (domain|api key|email)|authentication|9103|6003|6102|Unable to authenticate|Could not get.*zone|invalid_domain' "$alog"; then
+            echo "  · Cloudflare 认证或域名不在该账号下：请确认邮箱、Global API Key 正确，且该域名的主域名在这个账号里"
+        elif grep -qiE 'timed? ?out|Could not resolve|Failed to connect|Connection (refused|reset)|SSL connect' "$alog"; then
+            echo "  · 网络问题：本机连不上 Let's Encrypt 或 Cloudflare API（检查 DNS、出口 IP 是否可访问外网，刚修改出口 IP 后可用菜单 6 换回）"
+        elif grep -qiE 'NXDOMAIN|DNS problem|TXT|dnssleep|Verify finished' "$alog"; then
+            echo "  · DNS 验证没通过：TXT 记录没生效，稍等几分钟后重试"
+        else
+            echo "  · 其它原因，请看上面 acme.sh 的输出"
+        fi
+        echo "  · 详细日志: ${ACME_SH%/*}/acme.sh.log"
+        rm -f "$alog"; return 1
     fi
+    rm -f "$alog"
 
     mkdir -p "$CERT_DIR" || { err "无法创建 $CERT_DIR"; return 1; }
     "$ACME_SH" --install-cert -d "$d" --ecc \
@@ -676,6 +744,7 @@ change_outbound() {
 after_dns() {
     local d=$1 ip=$2
     echo
+    save_domain "$d"
     set_outbound_ip "$ip"
     echo
     if confirm "是否为 $d 申请 SSL 证书？（保存到 $CERT_DIR，自动续签，已有文件会被覆盖）"; then
