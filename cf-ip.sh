@@ -139,9 +139,41 @@ api() {
     err "Cloudflare 返回: $(jq -r '[.errors[]?.message] | join("; ")' <<<"$RES" 2>/dev/null)"
 }
 
-# 登录一次，本次运行期间记住（不写入文件）
+# ---------- Cloudflare 账号保存（可选，实现全自动）----------
+CRED_FILE=${CRED_FILE:-/etc/cf-ip.cred}
+CRED_DECLINED=0 CRED_BAD=0
+
+# 从账号文件读取到 EMAIL / KEY（不 source，只取两行）
+load_cred() {
+    local e k
+    [[ -r $CRED_FILE ]] || return 1
+    e=$(sed -n 's/^EMAIL=//p' "$CRED_FILE" | head -n1 | tr -d '[:space:]')
+    k=$(sed -n 's/^KEY=//p' "$CRED_FILE" | head -n1 | tr -d '[:space:]')
+    [[ -n $e && -n $k ]] || return 1
+    EMAIL=$e KEY=$k
+}
+
+save_cred() {
+    local tmp
+    tmp=$(umask 077; mktemp "${CRED_FILE}.XXXXXX" 2>/dev/null) || { echo "${R}[警告] 无法写入 $CRED_FILE，账号未保存${N}" >&2; return 1; }
+    printf 'EMAIL=%s\nKEY=%s\n' "$EMAIL" "$KEY" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$CRED_FILE" \
+        || { rm -f "$tmp"; echo "${R}[警告] 保存账号失败${N}" >&2; return 1; }
+    echo "已保存 Cloudflare 账号到 $CRED_FILE（权限 600，仅 root 可读）。以后不用再输入；想取消保存，删除该文件即可。"
+}
+
+# 登录一次，本次运行期间记住。优先用已保存的账号；没有或失效时才询问，并可选择保存
 login() {
     [[ -n $EMAIL && -n $KEY ]] && return 0
+    local e k
+    if load_cred; then
+        if api GET "/zones?per_page=5"; then
+            echo "已使用保存的 Cloudflare 账号（$EMAIL）"; return 0
+        fi
+        echo "${R}已保存的账号验证失败，请重新输入（新账号验证通过后会覆盖保存）${N}"
+        EMAIL="" KEY=""; CRED_BAD=1
+    elif [[ -f $CRED_FILE ]]; then
+        CRED_BAD=1
+    fi
     echo
     read -rp "请输入 Cloudflare 邮箱: " EMAIL
     read -rsp "请输入 Global API Key（输入时不显示）: " KEY
@@ -149,6 +181,10 @@ login() {
     EMAIL=$(echo "$EMAIL" | tr -d '[:space:]')
     KEY=$(echo "$KEY" | tr -d '[:space:]')
     if [[ -n $EMAIL && -n $KEY ]] && api GET "/zones?per_page=5"; then
+        if [[ ! -f $CRED_FILE || $CRED_BAD == 1 ]] && (( ! CRED_DECLINED )); then
+            echo "提示: Global API Key 权限等同账号密码，保存后明文放在本机（仅 root 可读）。保存后「自动更换IP」可完全无人值守。"
+            if confirm "是否保存账号，以后不再输入？"; then save_cred; else CRED_DECLINED=1; fi
+        fi
         return 0
     fi
     EMAIL="" KEY=""
@@ -1007,6 +1043,131 @@ add_xboard_quick() {
     fi
 }
 
+# ---------- 8. 自动更换 IP（也可以用 `bash cf-ip.sh -auto` 直接运行）----------
+# 流程: 读取记录的域名 → 输入 Cloudflare 账号 → 测试各 IPv4 连通性 → 把解析改成连通最好的 IP → 出口 IP 同步改成该 IP（全程不再确认）
+# 可连通的标准: 6 个三网节点里至少通 AUTO_MIN_OK 个（默认 1）。可用环境变量 CF_EMAIL / CF_KEY 免输入账号。
+AUTO_MIN_OK=${AUTO_MIN_OK:-1}
+
+# 测试每个本机 IPv4 的连通数，结果存入 OKC[序号]（序号与 IPS 对应）
+probe_counts() {
+    local i j host port tmp status okc
+    OKC=()
+    tmp=$(mktemp -d) || { err "无法创建临时目录"; return 1; }
+    for i in "${!IPS[@]}"; do
+        [[ ${IPS[$i]} == *:* ]] && continue
+        for j in "${!PROBES[@]}"; do
+            read -r _ host port <<<"${PROBES[$j]}"
+            probe "${IPS[$i]}" "$host" "$port" > "$tmp/$i.$j" &
+        done
+    done
+    wait
+    for i in "${!IPS[@]}"; do
+        [[ ${IPS[$i]} == *:* ]] && continue
+        okc=0
+        for j in "${!PROBES[@]}"; do
+            read -r status _ < "$tmp/$i.$j"
+            [[ $status == ok ]] && okc=$((okc+1))
+        done
+        OKC[$i]=$okc
+    done
+    rm -rf "$tmp"
+}
+
+auto_change() {
+    local domain zone_id="" records=() records_json rows=() row i n ip total=${#PROBES[@]}
+    local record_id="" old_ip="" proxied=false body def4 bestn=-1 pick=-1 new_ip chk
+    local OKC=()
+    need_tools || return 1
+    load_ips
+    (( ${#IPS[@]} )) || { err "未检测到 IP 地址"; return 1; }
+
+    # 1. 记录的域名
+    if ! domain=$(saved_domain); then
+        echo "${R}[提示] 没有记录的域名（$DOMAIN_CONF 不存在或为空）。${N}"
+        echo "请先用菜单 2 / 3 / 5 设置一次域名解析，或在菜单 4 输入一次域名，之后再运行自动更换。"
+        return 1
+    fi
+    echo "当前记录的域名: ${G}${domain}${N}"
+
+    # 2. Cloudflare 账号
+    [[ -z $EMAIL ]] && EMAIL=${CF_EMAIL:-}
+    [[ -z $KEY ]] && KEY=${CF_KEY:-}
+    login || return 1
+    find_zone || return 1
+    get_records || return 1
+    if printf '%s\n' "${records[@]}" | grep -q ' CNAME '; then
+        err "$domain 是 CNAME 记录，不能自动改为 A 记录，请先在 Cloudflare 后台处理"; return 1
+    fi
+    for row in "${records[@]}"; do [[ $row == *" A "* ]] && rows+=("$row"); done
+    if (( ${#rows[@]} )); then
+        read -r record_id _ old_ip proxied <<<"${rows[0]}"
+        (( ${#rows[@]} > 1 )) && echo "${R}[提示] 该域名有 ${#rows[@]} 条 A 记录，只处理第一条（$old_ip）${N}"
+        echo "当前解析: ${G}${old_ip}${N}"
+    else
+        echo "当前解析: （没有 A 记录，将新建）"
+    fi
+
+    # 3. 测试连通性
+    echo "正在测试各 IPv4 到三网节点的连通性（约 10 秒）..."
+    probe_counts || return 1
+    def4=$(ip -4 route get 114.114.114.114 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}')
+    echo
+    for i in "${!IPS[@]}"; do
+        ip=${IPS[$i]}
+        if [[ $ip == *:* ]]; then continue; fi
+        echo "$((i+1)). ${NICS[$i]}  $ip  ${OKC[$i]}/${total} 通$([[ $ip == "$old_ip" ]] && echo "  (当前解析)")"
+        (( OKC[i] >= AUTO_MIN_OK && OKC[i] > bestn )) && bestn=${OKC[$i]}
+    done
+    echo
+
+    # 4. 没有可用 IP
+    if (( bestn < 0 )); then
+        echo "${R}[提示] 没有可用的连通 IP：所有 IPv4 到三网节点都不通（至少要通 ${AUTO_MIN_OK} 个）。解析和出口 IP 都没有改动。${N}"
+        return 2
+    fi
+
+    # 5. 选最优: 连通数最多；并列时优先当前解析的 IP，其次当前默认出口，再其次靠前的
+    for i in "${!IPS[@]}"; do
+        [[ ${IPS[$i]} == *:* ]] && continue
+        (( OKC[i] == bestn )) || continue
+        if [[ ${IPS[$i]} == "$old_ip" ]]; then pick=$i; break; fi
+        if (( pick < 0 )) || [[ ${IPS[$i]} == "$def4" ]]; then pick=$i; fi
+    done
+    new_ip=${IPS[$pick]}
+    echo "选中: ${G}${new_ip}${N}  (${bestn}/${total} 通)"
+
+    # 6. 修改解析
+    if [[ ${old_ip,,} == "${new_ip,,}" ]]; then
+        echo "当前解析的 IP 已是连通最好的，解析无需修改"
+    elif [[ -n $record_id ]]; then
+        body=$(jq -n --arg c "$new_ip" '{content:$c}')
+        api PATCH "/zones/$zone_id/dns_records/$record_id" "$body" || return 1
+        echo "解析已修改: $domain  $old_ip -> ${G}${new_ip}${N} （代理状态不变: $proxied）"
+    else
+        body=$(jq -n --arg n "$domain" --arg c "$new_ip" '{type:"A", name:$n, content:$c, ttl:1, proxied:false}')
+        api POST "/zones/$zone_id/dns_records" "$body" || return 1
+        echo "解析已新建: $domain -> ${G}${new_ip}${N}"
+    fi
+    # 自查: 重新读取，确认解析确实是新 IP
+    get_records || return 1
+    chk=$(printf '%s\n' "${records[@]}" | awk '$2=="A"{print $3; exit}')
+    if [[ ${chk,,} == "${new_ip,,}" ]]; then
+        echo "  [通过] Cloudflare 上 $domain 的 A 记录是 ${G}${new_ip}${N}"
+    else
+        err "自查失败：Cloudflare 上 A 记录是 ${chk:-空}，不是 $new_ip"; return 1
+    fi
+
+    # 7. 出口 IP（不再确认）
+    set_outbound_ip "$new_ip" noask || return 1
+    echo
+    echo "${G}自动更换完成${N}: $domain -> ${G}${new_ip}${N}"
+}
+
+# 命令行参数: -auto = 直接执行自动更换 IP 后退出
+case ${1:-} in
+    -auto|--auto|auto) auto_change; exit $? ;;
+esac
+
 # ---------- 主菜单 ----------
 while true; do
     load_ips
@@ -1020,8 +1181,9 @@ while true; do
     echo "5. 删除域名并新增域名"
     echo "6. 修改出口IP"
     echo "7. Xboard 一键添加服务器和节点（复制节点 $XB_TEMPLATE_ID）"
+    echo "8. 自动更换IP（改解析 + 改出口IP，无需确认；也可用 bash cf-ip.sh -auto）"
     echo "0. 退出"
-    read -rp "请选择 [0-7]: " choice || exit 0
+    read -rp "请选择 [0-8]: " choice || exit 0
     echo
     case $choice in
         1) enable_bbr ;;
@@ -1031,6 +1193,7 @@ while true; do
         5) replace_domain ;;
         6) change_outbound ;;
         7) add_xboard_quick ;;
+        8) auto_change ;;
         0) exit 0 ;;
         *) echo "输入无效，请重新选择"; continue ;;
     esac
