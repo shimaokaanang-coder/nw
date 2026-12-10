@@ -865,6 +865,24 @@ XB_TEMPLATE_ID=${XB_TEMPLATE_ID:-292}   # 复制哪个节点（可用环境变�
 XB_WAIT_SECS=${XB_WAIT_SECS:-60}        # 安装后等待面板收到连接的最长秒数
 XB_WAIT_STEP=${XB_WAIT_STEP:-5}
 
+# 卸载本机已有的 xboard-node（--purge 会清除旧配置）。已有节点在运行时直接安装会出错，所以安装前先执行一次。
+# 卸载失败（比如本来就没装）只提示，不中断安装。
+XB_UNINSTALL_URL=${XB_UNINSTALL_URL:-https://raw.githubusercontent.com/cedar2025/xboard-node/dev/install.sh}
+xb_uninstall_old() {
+    local sh="bash" rc
+    [[ $EUID -eq 0 ]] || sh="sudo bash"
+    if command -v xboard-node >/dev/null || systemctl list-unit-files 2>/dev/null | grep -qi xboard-node; then
+        echo "检测到本机已有 xboard-node，先卸载旧的（--purge）..."
+    else
+        echo "先执行一次卸载（本机没有检测到旧的 xboard-node，失败可忽略）..."
+    fi
+    curl -fsSL "$XB_UNINSTALL_URL" | $sh -s -- uninstall --purge --yes
+    local ps=("${PIPESTATUS[@]}")
+    rc=${ps[0]}; (( rc == 0 )) && rc=${ps[1]}
+    if (( rc == 0 )); then echo "  [通过] 旧的 xboard-node 已卸载"
+    else echo "  ${R}[提示] 卸载返回 $rc（可能本来就没装），继续安装${N}"; fi
+}
+
 # 安装前检查: 能否访问安装脚本和面板、是否 root、是否已安装。参数: 安装命令。有未通过项返回 1
 xb_preflight() {
     local cmd=$1 url panel code bad=0
@@ -886,7 +904,7 @@ xb_preflight() {
         echo "  ${R}[未通过] 命令里没找到面板地址${N}"; bad=1
     fi
     if command -v xboard-node >/dev/null || systemctl list-unit-files 2>/dev/null | grep -qi xboard-node; then
-        echo "  [提示] 这台服务器好像已经装过 xboard-node，重新执行可能会覆盖原来的配置"
+        echo "  [提示] 这台服务器好像已经装过 xboard-node，安装前会先卸载旧的（--purge，旧配置会被清除）"
     fi
     return $bad
 }
@@ -1022,11 +1040,12 @@ add_xboard_quick() {
         confirm "是否仍然强制执行安装命令？" || return 1
     else
         echo
-        confirm "检查全部通过，是否现在在这台服务器上执行安装命令？" || { echo "已跳过安装，需要时可手动执行上面的命令"; return 0; }
+        confirm "检查全部通过，是否现在在这台服务器上执行安装命令？（会先卸载本机已有的 xboard-node）" || { echo "已跳过安装，需要时可手动执行上面的命令"; return 0; }
     fi
 
-    # 7. 执行安装并验证
+    # 7. 先卸载本机已有的 xboard-node（已在运行时直接安装会出错），再执行安装并验证
     [[ $EUID -eq 0 ]] && cmd=${cmd//sudo /}
+    xb_uninstall_old
     bash -c "$cmd"
     rc=$?
     if (( rc != 0 )); then
