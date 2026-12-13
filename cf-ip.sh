@@ -1463,7 +1463,9 @@ rotate_nowhere() {
     nw_call GET /api/v1/nowhere/admin/nodes || return 1
     after=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$NW_RES")
     if [[ $(jq -r '.host' <<<"$after") != "$host" ]]; then err "自查失败：nowhere 节点的域名没有变成 $host"; return 1; fi
-    if [[ $(jq -S -c 'del(.host,.updated_at)' <<<"$node") != $(jq -S -c 'del(.host,.updated_at)' <<<"$after") ]]; then
+    # 只比较节点的配置字段（列表里还有在线人数、启用端口数等会实时变化的字段，不能参与比较）
+    local keep='{name,token,port_start,port_end,tls_mode,crt_path,key_path,default_up,default_down,morph_enabled,morph_grade,morph_cipher,rate,socks5_enabled,socks5_host,socks5_port,socks5_username,socks5_password,default_rate_up,default_rate_down,status,sort,remark,group_ids}'
+    if [[ $(jq -S -c "$keep" <<<"$node") != $(jq -S -c "$keep" <<<"$after") ]]; then
         err "自查失败：nowhere 节点保存后除域名外的字段发生了变化，请到管理页核对"; return 1
     fi
     echo "  [通过] nowhere 节点 $id 的域名已改为 $host，其余设置未变"
