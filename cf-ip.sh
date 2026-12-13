@@ -95,11 +95,24 @@ saved_domain() {
     echo "$d"
 }
 
+# 通用 KEY=VALUE 文件读写（不 source，只取指定的一行；写入时保留其他行）
+kv_get() {   # 文件 键
+    local v
+    [[ -r $1 ]] || return 1
+    v=$(sed -n "s/^$2=//p" "$1" | head -n1 | tr -d '\r')
+    [[ -n $v ]] || return 1
+    printf '%s' "$v"
+}
+kv_set() {   # 文件 键 值 [权限]
+    local f=$1 k=$2 v=$3 mode=${4:-644} tmp
+    tmp=$(umask 077; mktemp "${f}.XXXXXX" 2>/dev/null) || return 1
+    { [[ -f $f ]] && grep -v "^$k=" "$f"; printf '%s=%s\n' "$k" "$v"; } > "$tmp"
+    chmod "$mode" "$tmp" && mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+}
+
 save_domain() {
-    local d=$1 tmp
-    tmp=$(mktemp "${DOMAIN_CONF}.XXXXXX" 2>/dev/null) || { echo "${R}[警告] 无法写入配置文件 $DOMAIN_CONF，域名未记录${N}" >&2; return 1; }
-    printf '# cf-ip.sh 当前使用的域名（由脚本自动维护）\nDOMAIN=%s\n' "$d" > "$tmp" &&
-        chmod 644 "$tmp" && mv -f "$tmp" "$DOMAIN_CONF" || { rm -f "$tmp"; echo "${R}[警告] 写入配置文件失败，域名未记录${N}" >&2; return 1; }
+    local d=$1
+    kv_set "$DOMAIN_CONF" DOMAIN "$d" 644 || { echo "${R}[警告] 无法写入配置文件 $DOMAIN_CONF，域名未记录${N}" >&2; return 1; }
     [[ $(saved_domain) == "$d" ]] || { echo "${R}[警告] 配置文件自查失败${N}" >&2; return 1; }
     echo "已记录当前域名: ${G}${d}${N}（$DOMAIN_CONF）"
 }
@@ -154,10 +167,8 @@ load_cred() {
 }
 
 save_cred() {
-    local tmp
-    tmp=$(umask 077; mktemp "${CRED_FILE}.XXXXXX" 2>/dev/null) || { echo "${R}[警告] 无法写入 $CRED_FILE，账号未保存${N}" >&2; return 1; }
-    printf 'EMAIL=%s\nKEY=%s\n' "$EMAIL" "$KEY" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$CRED_FILE" \
-        || { rm -f "$tmp"; echo "${R}[警告] 保存账号失败${N}" >&2; return 1; }
+    kv_set "$CRED_FILE" EMAIL "$EMAIL" 600 && kv_set "$CRED_FILE" KEY "$KEY" 600 \
+        || { echo "${R}[警告] 无法写入 $CRED_FILE，账号未保存${N}" >&2; return 1; }
     echo "已保存 Cloudflare 账号到 $CRED_FILE（权限 600，仅 root 可读）。以后不用再输入；想取消保存，删除该文件即可。"
 }
 
@@ -422,6 +433,7 @@ test_ips() {
     (( n )) || echo "没有可测试的 IPv4 地址"
     echo
     echo "提示: 不通 可能是该 IP 被封，也可能是该 IP 未正确绑定或路由异常；偶发超时可再测一次。"
+    rotate_setup
 }
 
 # 恢复被删除的记录。参数: zone_id 若干条记录JSON
@@ -685,10 +697,34 @@ ensure_cron() {
 }
 
 # 为域名申请 Let's Encrypt 证书（Cloudflare DNS 验证），保存到 $CERT_DIR 并自动续签。参数: 域名
+# 泛域名证书的主域名: 域名有 2 个以上的点就取上一级（test.911panda.top -> 911panda.top），否则就是它自己
+cert_base() {
+    local d=$1 dots
+    dots=${d//[^.]/}
+    if (( ${#dots} >= 2 )); then echo "${d#*.}"; else echo "$d"; fi
+}
+
+# 现有证书是否已经是覆盖 *.$2 的泛域名证书、私钥匹配、至少还有 7 天有效期
+cert_covers() {
+    local p=$2 dre
+    dre=${p//./\\.}
+    [[ -s $CERT_DIR/cert.crt && -s $CERT_DIR/private.key ]] || return 1
+    openssl x509 -in "$CERT_DIR/cert.crt" -noout -text 2>/dev/null | grep -qiE "DNS:\*\.${dre}(,|$|[[:space:]])" || return 1
+    openssl x509 -in "$CERT_DIR/cert.crt" -noout -checkend 604800 >/dev/null 2>&1 || return 1
+    [[ $(openssl x509 -in "$CERT_DIR/cert.crt" -noout -pubkey 2>/dev/null | sha256sum) == \
+       $(openssl pkey -in "$CERT_DIR/private.key" -pubout 2>/dev/null | sha256sum) ]]
+}
+
+# 为域名所在的主域名申请泛域名证书（*.主域名 + 主域名）。已有覆盖它的有效证书就直接跳过
 issue_cert() {
-    local d=$1 rc bad=0 dre end alog
+    local d=$1 rc bad=0 dre end alog p
     [[ $EUID -eq 0 ]] || { err "申请证书需要 root 权限"; return 1; }
     command -v openssl >/dev/null || { err "请先安装 openssl"; return 1; }
+    p=$(cert_base "$d")
+    if cert_covers "$d" "$p"; then
+        echo "  [通过] 现有泛域名证书（*.$p）已覆盖 $d 且有效期充足，不需要重新申请"
+        return 0
+    fi
     login || return 1
 
     if [[ ! -x $ACME_SH ]]; then
@@ -700,9 +736,9 @@ issue_cert() {
         fi
     fi
 
-    echo "正在向 Let's Encrypt 申请 $d 的证书（DNS 验证，约需 1~2 分钟）..."
+    echo "正在向 Let's Encrypt 申请泛域名证书 *.$p（DNS 验证，约需 1~2 分钟）..."
     alog=$(mktemp) || { err "无法创建临时文件"; return 1; }
-    CF_Email="$EMAIL" CF_Key="$KEY" "$ACME_SH" --issue --dns dns_cf -d "$d" -k ec-384 --server letsencrypt 2>&1 | tee "$alog"
+    CF_Email="$EMAIL" CF_Key="$KEY" "$ACME_SH" --issue --dns dns_cf -d "$p" -d "*.$p" -k ec-384 --server letsencrypt 2>&1 | tee "$alog"
     rc=${PIPESTATUS[0]}
     if (( rc == 2 )); then
         echo "该域名已有未到期的证书，直接使用现有证书"
@@ -727,7 +763,7 @@ issue_cert() {
     rm -f "$alog"
 
     mkdir -p "$CERT_DIR" || { err "无法创建 $CERT_DIR"; return 1; }
-    "$ACME_SH" --install-cert -d "$d" --ecc \
+    "$ACME_SH" --install-cert -d "$p" --ecc \
         --key-file "$CERT_DIR/private.key" --fullchain-file "$CERT_DIR/cert.crt" \
         || { err "证书安装到 $CERT_DIR 失败"; return 1; }
     chmod 600 "$CERT_DIR/private.key"
@@ -739,11 +775,12 @@ issue_cert() {
     else
         echo "  ${R}[失败] 证书文件不存在或为空${N}"; err "证书自查失败"; return 1
     fi
-    dre=${d//./\\.}
-    if openssl x509 -in "$CERT_DIR/cert.crt" -noout -text 2>/dev/null | grep -qiE "DNS:${dre}(,|$|[[:space:]])"; then
-        echo "  [通过] 证书包含域名 $d"
+    dre=${p//./\\.}
+    if openssl x509 -in "$CERT_DIR/cert.crt" -noout -text 2>/dev/null | grep -qiE "DNS:\*\.${dre}(,|$|[[:space:]])" &&
+       openssl x509 -in "$CERT_DIR/cert.crt" -noout -text 2>/dev/null | grep -qiE "DNS:${dre}(,|$|[[:space:]])"; then
+        echo "  [通过] 证书包含 *.$p 和 $p（$d 在覆盖范围内）"
     else
-        echo "  ${R}[失败] 证书里没有域名 $d${N}"; bad=1
+        echo "  ${R}[失败] 证书里没有 *.$p 或 $p${N}"; bad=1
     fi
     if [[ $(openssl x509 -in "$CERT_DIR/cert.crt" -noout -pubkey 2>/dev/null | sha256sum) == \
           $(openssl pkey -in "$CERT_DIR/private.key" -pubout 2>/dev/null | sha256sum) ]]; then
@@ -784,7 +821,7 @@ after_dns() {
     save_domain "$d"
     set_outbound_ip "$ip"
     echo
-    if confirm "是否为 $d 申请 SSL 证书？（保存到 $CERT_DIR，自动续签，已有文件会被覆盖）"; then
+    if confirm "是否申请泛域名 SSL 证书（覆盖 $d 所在的整个主域名，已有覆盖它的有效证书会直接跳过；保存到 $CERT_DIR，自动续签）？"; then
         issue_cert "$d"
     fi
     echo
@@ -827,14 +864,9 @@ xb_call() {
     return 0
 }
 
-# 登录 Xboard 后台。输入一个字段: 后台地址!邮箱!密码（账号密码只在本次运行中使用，不写入文件）
-xb_login() {
-    [[ -n $XB_AUTH ]] && return 0
-    local s url rest email pass body auth admin
-    echo
-    echo "请输入 后台地址!邮箱!密码 （用 ! 分隔，例如 https://panel.example.com/abcd1234!admin@example.com!密码）"
-    read -rsp "输入（不会显示）: " s
-    echo
+# 用 "后台地址!邮箱!密码" 登录 Xboard 后台。参数: 这一整段字符串
+xb_login_str() {
+    local s=$1 url rest email pass body auth admin
     s=${s%$'\r'}
     [[ $s == *'!'*'!'* ]] || { err "格式不对，应为 后台地址!邮箱!密码"; return 1; }
     url=${s%%!*}; rest=${s#*!}
@@ -853,6 +885,23 @@ xb_login() {
     if [[ $admin != 1 && $admin != true ]]; then err "该账号不是管理员"; XB_BASE="" XB_PATH=""; return 1; fi
     XB_AUTH=$auth
     echo "${G}登录成功${N}"
+}
+
+# 登录 Xboard 后台：优先用已保存的账号（菜单 4 里记录），没有才询问
+xb_login() {
+    [[ -n $XB_AUTH ]] && return 0
+    local s
+    if s=$(kv_get "$CRED_FILE" XB_LOGIN); then
+        echo "使用已保存的 Xboard 后台账号登录..."
+        xb_login_str "$s" && return 0
+        [[ -t 0 ]] || { err "已保存的后台账号登录失败（改过密码？请删除 $CRED_FILE 里的 XB_LOGIN 行，到菜单 4 重新输入）"; return 1; }
+        echo "已保存的后台账号登录失败，请重新输入"
+    fi
+    echo
+    echo "请输入 后台地址!邮箱!密码 （用 ! 分隔，例如 https://panel.example.com/abcd1234!admin@example.com!密码）"
+    read -rsp "输入（不会显示）: " s
+    echo
+    xb_login_str "$s"
 }
 
 xb_rollback_machine() {
@@ -1066,6 +1115,7 @@ add_xboard_quick() {
 # 流程: 读取记录的域名 → 输入 Cloudflare 账号 → 测试各 IPv4 连通性 → 把解析改成连通最好的 IP → 出口 IP 同步改成该 IP（全程不再确认）
 # 可连通的标准: 6 个三网节点里至少通 AUTO_MIN_OK 个（默认 1）。可用环境变量 CF_EMAIL / CF_KEY 免输入账号。
 AUTO_MIN_OK=${AUTO_MIN_OK:-1}
+AUTO_RETEST_SECS=${AUTO_RETEST_SECS:-30}   # 判定不通后，等多少秒复测
 
 # 测试每个本机 IPv4 的连通数，结果存入 OKC[序号]（序号与 IPS 对应）
 probe_counts() {
@@ -1092,10 +1142,28 @@ probe_counts() {
     rm -rf "$tmp"
 }
 
+# 从 OKC 里选最优 IP（使用调用者的 OKC IPS old_ip def4，设置 bestn pick）。没有可用 IP 返回 1
+pick_best() {
+    local i
+    bestn=-1 pick=-1
+    for i in "${!IPS[@]}"; do
+        [[ ${IPS[$i]} == *:* ]] && continue
+        (( OKC[i] >= AUTO_MIN_OK && OKC[i] > bestn )) && bestn=${OKC[$i]}
+    done
+    (( bestn >= 0 )) || return 1
+    for i in "${!IPS[@]}"; do
+        [[ ${IPS[$i]} == *:* ]] && continue
+        (( OKC[i] == bestn )) || continue
+        if [[ -n $old_ip && ${IPS[$i]} == "$old_ip" ]]; then pick=$i; break; fi
+        if (( pick < 0 )) || [[ ${IPS[$i]} == "$def4" ]]; then pick=$i; fi
+    done
+    return 0
+}
+
 auto_change() {
     local domain zone_id="" records=() records_json rows=() row i n ip total=${#PROBES[@]}
     local record_id="" old_ip="" proxied=false body def4 bestn=-1 pick=-1 new_ip chk
-    local OKC=()
+    local OKC=() oi
     need_tools || return 1
     load_ips
     (( ${#IPS[@]} )) || { err "未检测到 IP 地址"; return 1; }
@@ -1135,23 +1203,34 @@ auto_change() {
         ip=${IPS[$i]}
         if [[ $ip == *:* ]]; then continue; fi
         echo "$((i+1)). ${NICS[$i]}  $ip  ${OKC[$i]}/${total} 通$([[ $ip == "$old_ip" ]] && echo "  (当前解析)")"
-        (( OKC[i] >= AUTO_MIN_OK && OKC[i] > bestn )) && bestn=${OKC[$i]}
     done
     echo
 
-    # 4. 没有可用 IP
-    if (( bestn < 0 )); then
+    # 4. 选最优: 连通数最多；并列时优先当前解析的 IP，其次当前默认出口，再其次靠前的
+    if ! pick_best; then
         echo "${R}[提示] 没有可用的连通 IP：所有 IPv4 到三网节点都不通（至少要通 ${AUTO_MIN_OK} 个）。解析和出口 IP 都没有改动。${N}"
         return 2
     fi
 
-    # 5. 选最优: 连通数最多；并列时优先当前解析的 IP，其次当前默认出口，再其次靠前的
-    for i in "${!IPS[@]}"; do
-        [[ ${IPS[$i]} == *:* ]] && continue
-        (( OKC[i] == bestn )) || continue
-        if [[ ${IPS[$i]} == "$old_ip" ]]; then pick=$i; break; fi
-        if (( pick < 0 )) || [[ ${IPS[$i]} == "$def4" ]]; then pick=$i; fi
-    done
+    # 5. 当前解析的 IP 对所有节点都不通: 等一会儿复测，仍然全部不通就判定被封，换域名
+    oi=-1
+    for i in "${!IPS[@]}"; do [[ -n $old_ip && ${IPS[$i]} == "$old_ip" ]] && oi=$i; done
+    if (( oi >= 0 )) && [[ $old_ip != *:* ]] && (( OKC[oi] == 0 )); then
+        echo "${R}当前解析的 IP $old_ip 对 ${total} 个节点全部不通${N}，${AUTO_RETEST_SECS} 秒后复测..."
+        sleep "$AUTO_RETEST_SECS"
+        probe_counts || return 1
+        if (( OKC[oi] == 0 )); then
+            pick_best || { echo "${R}[提示] 复测后没有可用的连通 IP，没有改动。${N}"; return 2; }
+            echo "复测仍然全部不通，判定 IP 被封，开始换域名"
+            if rotate_ready; then
+                rotate_core "${IPS[$pick]}"; return $?
+            fi
+            echo "${R}[提示] 缺少换域名所需的记录，这次只更换解析 IP（到菜单 4 记录后才会换域名）${N}"
+        else
+            echo "复测恢复（${OKC[$oi]}/${total} 通），不判定被封"
+            pick_best || return 2
+        fi
+    fi
     new_ip=${IPS[$pick]}
     echo "选中: ${G}${new_ip}${N}  (${bestn}/${total} 通)"
 
@@ -1182,9 +1261,322 @@ auto_change() {
     echo "${G}自动更换完成${N}: $domain -> ${G}${new_ip}${N}"
 }
 
-# 命令行参数: -auto = 直接执行自动更换 IP 后退出
+# ---------- 9. 换域名（IP 被封时: 新随机子域名 → 泛域名证书 → 改 vless / nowhere 节点并重装 → 删旧域名）----------
+NW_SCRIPT_URL=${NW_SCRIPT_URL:-https://raw.githubusercontent.com/shimaokaanang-coder/nw/main/nowhere-agent-19.sh}
+NW_TOKEN_V="" NW_PANEL_V="" NW_RES=""
+
+# 读取已记录的 nowhere 面板地址和管理 token
+nw_load() {
+    NW_TOKEN_V=$(kv_get "$CRED_FILE" NW_TOKEN) && NW_PANEL_V=$(kv_get "$DOMAIN_CONF" NW_PANEL) \
+        || { err "没有记录 nowhere 管理 token 或面板地址，请到菜单 4 输入"; return 1; }
+}
+
+# 调用 nowhere 插件的管理接口。参数: 方法 路径 [JSON]。使用 NW_TOKEN_V / NW_PANEL_V
+nw_call() {
+    local method=$1 path=$2 data=$3 hf raw code rc
+    hf=$(mktemp) || return 1
+    chmod 600 "$hf"
+    printf 'X-Admin-Token: %s\n' "$NW_TOKEN_V" > "$hf"
+    local args=(-sS --max-time 30 -A 'Mozilla/5.0' -X "$method" -H "@$hf"
+        -H 'Accept: application/json' -H 'Content-Type: application/json' -w $'\n%{http_code}')
+    [[ -n $data ]] && args+=(--data-binary @-)
+    raw=$(curl "${args[@]}" "${NW_PANEL_V%/}$path" <<<"$data")
+    rc=$?
+    rm -f "$hf"
+    (( rc == 0 )) || { err "连接 nowhere 面板失败，请检查面板地址和网络"; return 1; }
+    code=${raw##*$'\n'}
+    NW_RES=${raw%$'\n'*}
+    if ! jq -e . >/dev/null 2>&1 <<<"$NW_RES"; then
+        err "nowhere 面板返回的不是 JSON（HTTP $code）: $(printf '%s' "$NW_RES" | head -c 100 | tr '\n' ' ')"; return 1
+    fi
+    if [[ $code != 2* ]]; then
+        err "nowhere 面板返回: $(jq -r '.message // "HTTP '"$code"'"' <<<"$NW_RES")"; return 1
+    fi
+    return 0
+}
+
+# 菜单 4 调用: 缺哪项就提示输入一次并记录（回车跳过）。已有记录的不再提示
+rotate_setup() {
+    local s v pnl nm=""
+    need_tools >/dev/null 2>&1 || return 0
+
+    if ! kv_get "$CRED_FILE" XB_LOGIN >/dev/null; then
+        echo
+        echo "[记录] 被封后自动换域名需要 Xboard 后台账号（只记录一次，保存在 $CRED_FILE，权限 600）"
+        read -rsp "请输入 后台地址!邮箱!密码（直接回车跳过）: " s; echo
+        s=${s%$'\r'}
+        if [[ -n $s ]] && xb_login_str "$s"; then
+            kv_set "$CRED_FILE" XB_LOGIN "$s" 600 && echo "已记录 Xboard 后台账号"
+        fi
+    fi
+
+    if ! kv_get "$CRED_FILE" NW_TOKEN >/dev/null; then
+        echo
+        echo "[记录] 需要 nowhere 插件的管理 token（只记录一次）"
+        read -rsp "请输入 nowhere 管理 token（直接回车跳过）: " s; echo
+        s=${s%$'\r'}
+        if [[ -n $s ]]; then
+            pnl=$(kv_get "$DOMAIN_CONF" NW_PANEL) || pnl=$XB_BASE
+            if [[ -n $pnl ]]; then read -rp "nowhere 所在面板地址（直接回车 = $pnl）: " v; [[ -n $v ]] && pnl=$v
+            else read -rp "nowhere 所在面板地址（如 https://www.example.com）: " pnl; fi
+            pnl=$(echo "${pnl%/}" | tr -d '[:space:]')
+            if [[ $pnl =~ ^https?://[^/]+$ ]]; then
+                NW_TOKEN_V=$s NW_PANEL_V=$pnl
+                if nw_call GET /api/v1/nowhere/admin/nodes && jq -e '.data|type=="array"' >/dev/null 2>&1 <<<"$NW_RES"; then
+                    kv_set "$CRED_FILE" NW_TOKEN "$s" 600 && kv_set "$DOMAIN_CONF" NW_PANEL "$pnl" 644 \
+                        && echo "已记录 nowhere 管理 token 和面板地址 $pnl"
+                else
+                    echo "没有记录（上面是原因）"
+                fi
+            else
+                err "面板地址格式不对（只填 https://域名），没有记录"
+            fi
+        fi
+    fi
+
+    if ! kv_get "$DOMAIN_CONF" VLESS_NODE_ID >/dev/null; then
+        echo
+        read -rp "请输入 vless 节点 ID（Xboard 里的节点 ID，直接回车跳过）: " v
+        if [[ -n $v ]]; then
+            if [[ ! $v =~ ^[0-9]+$ ]]; then
+                err "节点 ID 必须是数字，没有记录"
+            else
+                if [[ -n $XB_AUTH ]] || { kv_get "$CRED_FILE" XB_LOGIN >/dev/null && xb_login; }; then
+                    if xb_call GET "/api/v2/$XB_PATH/server/manage/getNodes"; then
+                        nm=$(jq -r --argjson id "$v" '.data[]? | select(.id==$id) | "\(.name)（\(.type)，\(.host)）"' <<<"$XB_RES")
+                        [[ -n $nm ]] || { err "Xboard 里没有 ID 为 $v 的节点，没有记录"; v=""; }
+                    else v=""; fi
+                else
+                    echo "（还没有记录后台账号，暂时无法校验，先记录）"
+                fi
+                [[ -n $v ]] && kv_set "$DOMAIN_CONF" VLESS_NODE_ID "$v" 644 && echo "已记录 vless 节点 ID: $v ${nm}"
+            fi
+        fi
+    fi
+
+    if ! kv_get "$DOMAIN_CONF" NOWHERE_NODE_ID >/dev/null; then
+        echo
+        read -rp "请输入 nowhere 节点 ID（nowhere 管理页里的节点 ID，直接回车跳过）: " v
+        if [[ -n $v ]]; then
+            nm=""
+            if [[ ! $v =~ ^[0-9]+$ ]]; then
+                err "节点 ID 必须是数字，没有记录"
+            else
+                if nw_load 2>/dev/null; then
+                    if nw_call GET /api/v1/nowhere/admin/nodes; then
+                        nm=$(jq -r --argjson id "$v" '.data[]? | select(.id==$id) | "\(.name)（\(.host)）"' <<<"$NW_RES")
+                        [[ -n $nm ]] || { err "nowhere 里没有 ID 为 $v 的节点，没有记录"; v=""; }
+                    else v=""; fi
+                else
+                    echo "（还没有记录 nowhere token，暂时无法校验，先记录）"
+                fi
+                [[ -n $v ]] && kv_set "$DOMAIN_CONF" NOWHERE_NODE_ID "$v" 644 && echo "已记录 nowhere 节点 ID: $v ${nm}"
+            fi
+        fi
+    fi
+}
+
+# 换域名所需的记录是否齐全
+rotate_ready() {
+    local miss=()
+    kv_get "$DOMAIN_CONF" VLESS_NODE_ID >/dev/null || miss+=("vless 节点 ID")
+    kv_get "$DOMAIN_CONF" NOWHERE_NODE_ID >/dev/null || miss+=("nowhere 节点 ID")
+    kv_get "$DOMAIN_CONF" NW_PANEL >/dev/null || miss+=("nowhere 面板地址")
+    kv_get "$CRED_FILE" XB_LOGIN >/dev/null || miss+=("Xboard 后台账号")
+    kv_get "$CRED_FILE" NW_TOKEN >/dev/null || miss+=("nowhere 管理 token")
+    (( ${#miss[@]} == 0 )) && return 0
+    err "换域名还缺少记录: ${miss[*]}。请先到菜单 4，按提示输入一次"
+}
+
+# 删除某个域名在 Cloudflare 的全部解析记录（A/AAAA/CNAME），并回读确认。参数: 域名
+delete_domain_records() {
+    local domain=$1 zone_id="" records=() records_json row rid n=0
+    find_zone || return 1
+    get_records || return 1
+    for row in "${records[@]}"; do
+        read -r rid _ <<<"$row"
+        api DELETE "/zones/$zone_id/dns_records/$rid" || return 1
+        n=$((n+1))
+    done
+    get_records || return 1
+    (( ${#records[@]} == 0 )) || { err "$domain 仍有 ${#records[@]} 条解析记录没删掉"; return 1; }
+    echo "  [通过] 旧域名 $domain 的 $n 条解析记录已删除"
+}
+
+# 重装 xboard-node: 先卸载旧的，再取这台服务器的安装命令并运行。参数: api2 机器ID
+xb_reinstall_machine() {
+    local api2=$1 mid=$2 cmd="" rc
+    if xb_call GET "$api2/machine/installCommand?id=$mid" 2>/dev/null; then
+        cmd=$(jq -r '.data.command // empty' <<<"$XB_RES")
+    fi
+    [[ -n $cmd ]] || { err "没能获取到服务器 $mid 的安装命令"; return 1; }
+    echo "xboard-node 安装命令: $cmd"
+    [[ $EUID -eq 0 ]] && cmd=${cmd//sudo /}
+    xb_uninstall_old
+    bash -c "$cmd"
+    rc=$?
+    (( rc == 0 )) || { err "xboard-node 安装命令执行失败（退出码 $rc）"; return 1; }
+    echo "  [通过] xboard-node 安装命令执行完成"
+    if xb_wait_machine "$api2" "$mid"; then echo "  [通过] 面板已收到这台服务器的连接"
+    else echo "  [提示] ${XB_WAIT_SECS} 秒内面板还没收到连接，可能仍在启动，请稍后到后台查看"; fi
+}
+
+# vless 节点: 只改 host，其余字段原样保存；回读核对；然后重装 xboard-node。参数: 新域名
+rotate_vless() {
+    local host=$1 id api2 node payload after mid
+    id=$(kv_get "$DOMAIN_CONF" VLESS_NODE_ID) || { err "没有记录 vless 节点 ID"; return 1; }
+    xb_login || return 1
+    api2="/api/v2/$XB_PATH/server"
+    xb_call GET "$api2/manage/getNodes" || return 1
+    node=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$XB_RES")
+    [[ -n $node ]] || { err "Xboard 里没有 ID 为 $id 的 vless 节点"; return 1; }
+    mid=$(jq -r '.machine_id // empty' <<<"$node")
+    [[ $mid =~ ^[0-9]+$ && $mid != 0 ]] || { err "vless 节点 $id 没有绑定服务器，无法重装 xboard-node"; return 1; }
+    echo "vless 节点 $id: $(jq -r '"\(.name)（\(.type)，\(.host):\(.port)）"' <<<"$node") -> 域名改为 $host"
+    payload=$(jq -c --arg host "$host" '
+        {id, type, name, show, group_ids, route_ids, parent_id, machine_id, enabled, host:$host, port,
+         server_port, tags, excludes, ips, rate, rate_time_enable, rate_time_ranges,
+         custom_outbounds, custom_routes, cert_config, protocol_settings, transfer_enable}
+        | with_entries(select(.value != null))' <<<"$node")
+    xb_call POST "$api2/manage/save" "$payload" || return 1
+    xb_call GET "$api2/manage/getNodes" || return 1
+    after=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$XB_RES")
+    [[ -n $after ]] || { err "保存后读不到 vless 节点 $id，请到后台核对"; return 1; }
+    if [[ $(jq -r '.host' <<<"$after") != "$host" ]]; then err "自查失败：vless 节点的域名没有变成 $host"; return 1; fi
+    if [[ $(jq -S -c '{type,name,machine_id,port,server_port}' <<<"$node") != $(jq -S -c '{type,name,machine_id,port,server_port}' <<<"$after") ]]; then
+        err "自查失败：vless 节点保存后除域名外的字段发生了变化，请到后台核对"; return 1
+    fi
+    echo "  [通过] vless 节点 $id 的域名已改为 $host，其余设置未变"
+    xb_reinstall_machine "$api2" "$mid"
+}
+
+# nowhere 节点: 只改 host；回读核对；然后停掉端口服务并重新安装 agent。参数: 新域名
+rotate_nowhere() {
+    local host=$1 id node ntoken name ps pe file after
+    id=$(kv_get "$DOMAIN_CONF" NOWHERE_NODE_ID) || { err "没有记录 nowhere 节点 ID"; return 1; }
+    nw_load || return 1
+    nw_call GET /api/v1/nowhere/admin/nodes || return 1
+    node=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$NW_RES")
+    [[ -n $node ]] || { err "nowhere 里没有 ID 为 $id 的节点"; return 1; }
+    echo "nowhere 节点 $id: $(jq -r '"\(.name)（\(.host)）"' <<<"$node") -> 域名改为 $host"
+    nw_call PUT "/api/v1/nowhere/admin/nodes/$id" "$(jq -nc --arg h "$host" '{host:$h}')" || return 1
+    nw_call GET /api/v1/nowhere/admin/nodes || return 1
+    after=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$NW_RES")
+    if [[ $(jq -r '.host' <<<"$after") != "$host" ]]; then err "自查失败：nowhere 节点的域名没有变成 $host"; return 1; fi
+    if [[ $(jq -S -c 'del(.host,.updated_at)' <<<"$node") != $(jq -S -c 'del(.host,.updated_at)' <<<"$after") ]]; then
+        err "自查失败：nowhere 节点保存后除域名外的字段发生了变化，请到管理页核对"; return 1
+    fi
+    echo "  [通过] nowhere 节点 $id 的域名已改为 $host，其余设置未变"
+
+    ntoken=$(jq -r '.token' <<<"$node"); name=$(jq -r '.name // "Nowhere"' <<<"$node")
+    ps=$(jq -r '.port_start // 20000' <<<"$node"); pe=$(jq -r '.port_end // 30000' <<<"$node")
+    file=${NW_SCRIPT_URL%%\?*}; file=/root/${file##*/}
+    echo "停止所有端口服务并重新安装 nowhere-agent ..."
+    curl -fL --retry 3 "$NW_SCRIPT_URL" -o "$file" || { err "下载 nowhere 安装脚本失败（连不上 GitHub？）"; return 1; }
+    bash "$file" install --panel "${NW_PANEL_V%/}" --token "$ntoken" --id "$id" --name "$name" \
+        --port-start "$ps" --port-end "$pe" --yes || { err "nowhere-agent 安装失败"; return 1; }
+    if systemctl is-active --quiet nowhere-agent 2>/dev/null; then echo "  [通过] nowhere-agent 服务正在运行"
+    else echo "  ${R}[提示] nowhere-agent 服务没有处于运行状态，请执行 systemctl status nowhere-agent 查看${N}"; fi
+}
+
+ROT_STEP="" ROT_OLD=""
+rotate_stop() {
+    err "$1"
+    echo "${R}已停在「$ROT_STEP」。旧域名 $ROT_OLD 的解析没有删除，可修正问题后再运行；已改动的部分见上面的输出。${N}"
+    return 1
+}
+
+# 换域名主流程。参数: 要使用的新 IP（IPv4）
+rotate_core() {
+    local new_ip=$1 domain zone_id="" records=() records_json body nd p i chk=""
+    ROT_OLD=$(saved_domain) || { err "没有记录的域名"; return 1; }
+    p=$(cert_base "$ROT_OLD")
+    echo
+    echo "${G}===== 换域名: $ROT_OLD  ->  新随机子域名（$p 下），IP $new_ip =====${N}"
+
+    ROT_STEP="1/8 新增随机子域名解析"
+    for i in 1 2 3 4 5 6 7 8; do
+        nd=$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 6).$p
+        domain=$nd
+        find_zone || { rotate_stop "找不到 $nd 所在的 Cloudflare 域名"; return 1; }
+        get_records || { rotate_stop "读取解析记录失败"; return 1; }
+        (( ${#records[@]} == 0 )) && break
+        nd=""
+    done
+    [[ -n $nd ]] || { rotate_stop "连续 8 次随机的子域名都已存在，请重试"; return 1; }
+    body=$(jq -n --arg n "$nd" --arg c "$new_ip" '{type:"A", name:$n, content:$c, ttl:1, proxied:false}')
+    api POST "/zones/$zone_id/dns_records" "$body" || { rotate_stop "新增解析失败"; return 1; }
+    get_records || { rotate_stop "新增后读取解析失败"; return 1; }
+    chk=$(printf '%s\n' "${records[@]}" | awk '$2=="A"{print $3; exit}')
+    [[ ${chk,,} == "${new_ip,,}" ]] || { rotate_stop "自查失败：新域名的 A 记录是 ${chk:-空}，不是 $new_ip"; return 1; }
+    echo "  [通过] 新域名 ${G}${nd}${N} -> ${G}${new_ip}${N}"
+
+    ROT_STEP="2/8 修改出口 IP"
+    set_outbound_ip "$new_ip" noask || echo "${R}[提示] 出口 IP 没有设置成功，继续后面的步骤${N}"
+
+    ROT_STEP="3/8 泛域名证书"
+    issue_cert "$nd" || { rotate_stop "证书步骤失败"; return 1; }
+
+    ROT_STEP="4/8 修改 vless 节点并重装 xboard-node"
+    rotate_vless "$nd" || { rotate_stop "vless 节点处理失败"; return 1; }
+
+    ROT_STEP="5/8 修改 nowhere 节点并重装 nowhere-agent"
+    rotate_nowhere "$nd" || { rotate_stop "nowhere 节点处理失败"; return 1; }
+
+    ROT_STEP="6/8 记录新域名"
+    save_domain "$nd" || { rotate_stop "记录新域名失败"; return 1; }
+
+    ROT_STEP="7/8 删除旧域名解析"
+    delete_domain_records "$ROT_OLD" || { rotate_stop "删除旧域名解析失败"; return 1; }
+
+    echo
+    echo "${G}换域名完成${N}: $ROT_OLD -> ${G}${nd}${N}（IP ${G}${new_ip}${N}）"
+    echo "提示: 用户需要刷新订阅才能拿到新域名。"
+}
+
+# 手动换域名（菜单 9 / -rotate）: 测速选最优 IP，然后走换域名流程。参数: yes = 不再确认
+rotate_manual() {
+    local yes=$1 domain zone_id="" records=() records_json row i ip total=${#PROBES[@]}
+    local OKC=() bestn=-1 pick=-1 def4 old_ip="" new_ip
+    need_tools || return 1
+    load_ips
+    (( ${#IPS[@]} )) || { err "未检测到 IP 地址"; return 1; }
+    if ! domain=$(saved_domain); then
+        echo "${R}[提示] 没有记录的域名。请先用菜单 2 / 3 / 5 设置，或在菜单 4 输入一次域名。${N}"; return 1
+    fi
+    rotate_ready || return 1
+    echo "当前记录的域名: ${G}${domain}${N}"
+    [[ -z $EMAIL ]] && EMAIL=${CF_EMAIL:-}
+    [[ -z $KEY ]] && KEY=${CF_KEY:-}
+    login || return 1
+    find_zone || return 1
+    get_records || return 1
+    for row in "${records[@]}"; do [[ $row == *" A "* ]] && { read -r _ _ old_ip _ <<<"$row"; break; }; done
+    echo "当前解析: ${old_ip:-（没有 A 记录）}"
+    echo "正在测试各 IPv4 到三网节点的连通性（约 10 秒）..."
+    probe_counts || return 1
+    def4=$(ip -4 route get 114.114.114.114 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}')
+    echo
+    for i in "${!IPS[@]}"; do
+        ip=${IPS[$i]}; [[ $ip == *:* ]] && continue
+        echo "$((i+1)). ${NICS[$i]}  $ip  ${OKC[$i]}/${total} 通$([[ $ip == "$old_ip" ]] && echo "  (当前解析)")"
+    done
+    echo
+    if ! pick_best; then
+        echo "${R}[提示] 没有可用的连通 IP：所有 IPv4 到三网节点都不通。没有做任何改动。${N}"; return 2
+    fi
+    new_ip=${IPS[$pick]}
+    echo "新域名将使用: ${G}${new_ip}${N}  (${bestn}/${total} 通)"
+    if [[ $yes != yes ]]; then
+        confirm "确认换域名？（新增随机子域名 → 泛域名证书 → 改 vless 和 nowhere 节点并重装 → 最后删除旧域名 $domain）" || { echo "已取消"; return 0; }
+    fi
+    rotate_core "$new_ip"
+}
+
+# 命令行参数: -auto = 自动更换 IP（被封则换域名）后退出；-rotate = 直接换域名（不再确认）后退出
 case ${1:-} in
     -auto|--auto|auto) auto_change; exit $? ;;
+    -rotate|--rotate) rotate_manual yes; exit $? ;;
 esac
 
 # ---------- 主菜单 ----------
@@ -1201,8 +1593,9 @@ while true; do
     echo "6. 修改出口IP"
     echo "7. Xboard 一键添加服务器和节点（复制节点 $XB_TEMPLATE_ID）"
     echo "8. 自动更换IP（改解析 + 改出口IP，无需确认；也可用 bash cf-ip.sh -auto）"
+    echo "9. 换域名（新随机子域名 + 泛域名证书 + 改 vless / nowhere 节点并重装 + 删旧域名；也可用 bash cf-ip.sh -rotate）"
     echo "0. 退出"
-    read -rp "请选择 [0-8]: " choice || exit 0
+    read -rp "请选择 [0-9]: " choice || exit 0
     echo
     case $choice in
         1) enable_bbr ;;
@@ -1213,6 +1606,7 @@ while true; do
         6) change_outbound ;;
         7) add_xboard_quick ;;
         8) auto_change ;;
+        9) rotate_manual ;;
         0) exit 0 ;;
         *) echo "输入无效，请重新选择"; continue ;;
     esac
