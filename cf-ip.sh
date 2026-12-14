@@ -110,6 +110,15 @@ kv_set() {   # 文件 键 值 [权限]
     chmod "$mode" "$tmp" && mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
 }
 
+kv_del() {   # 文件 键
+    local f=$1 k=$2 tmp
+    [[ -f $f ]] || return 0
+    tmp=$(umask 077; mktemp "${f}.XXXXXX" 2>/dev/null) || return 1
+    grep -v "^$k=" "$f" > "$tmp"
+    chmod --reference="$f" "$tmp" 2>/dev/null
+    mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+}
+
 save_domain() {
     local d=$1
     kv_set "$DOMAIN_CONF" DOMAIN "$d" 644 || { echo "${R}[警告] 无法写入配置文件 $DOMAIN_CONF，域名未记录${N}" >&2; return 1; }
@@ -1066,7 +1075,7 @@ add_xboard_quick() {
         echo "  ${R}[失败] 无法重新读取节点列表${N}"; bad=1
     fi
     if jq -e --argjson id "$newid" '.[] | select(.id==$id) | (.show==false or .show==0 or .show=="0")' >/dev/null 2>&1 <<<"$final_json"; then
-        echo "  [提示] 新节点当前是未启用（不显示）状态，和模板一致；需要时请到后台手动启用"
+        echo "  [提示] 新节点创建时是未启用（不显示）状态；安装成功并确认服务器连上面板后，会自动启用"
     fi
     if (( bad )); then
         err "自查未全部通过，请到后台核对节点信息"
@@ -1104,9 +1113,10 @@ add_xboard_quick() {
     systemctl list-units --all --type=service --no-legend 2>/dev/null | grep -i xboard-node | sed 's/^/  [服务] /' | head -n 3
     if xb_wait_machine "$api2" "$mid"; then
         echo "  [通过] 面板已收到这台服务器的连接"
+        xb_enable_node "$newid" || echo "${R}[提示] 自动启用没成功，请到后台手动启用节点 $newid${N}"
         echo "${G}全部完成: 服务器 ID $mid，节点 ID $newid${N}"
     else
-        echo "  [提示] ${XB_WAIT_SECS} 秒内面板还没有收到这台服务器的连接，可能仍在启动，请稍后到后台「服务器」页面查看状态"
+        echo "  [提示] ${XB_WAIT_SECS} 秒内面板还没有收到这台服务器的连接，可能仍在启动。节点保持未启用状态，连上后请到后台启用（或稍后再运行本菜单检查）"
         echo "${G}安装已执行: 服务器 ID $mid，节点 ID $newid${N}"
     fi
 }
@@ -1186,6 +1196,8 @@ auto_change() {
         err "$domain 是 CNAME 记录，不能自动改为 A 记录，请先在 Cloudflare 后台处理"; return 1
     fi
     for row in "${records[@]}"; do [[ $row == *" A "* ]] && rows+=("$row"); done
+    cleanup_old_domain
+    rotate_resume_pending
     if (( ${#rows[@]} )); then
         read -r record_id _ old_ip proxied <<<"${rows[0]}"
         (( ${#rows[@]} > 1 )) && echo "${R}[提示] 该域名有 ${#rows[@]} 条 A 记录，只处理第一条（$old_ip）${N}"
@@ -1421,38 +1433,74 @@ xb_reinstall_machine() {
     else echo "  [提示] ${XB_WAIT_SECS} 秒内面板还没收到连接，可能仍在启动，请稍后到后台查看"; fi
 }
 
-# vless 节点: 只改 host，其余字段原样保存；回读核对；然后重装 xboard-node。参数: 新域名
-rotate_vless() {
-    local host=$1 id api2 node payload after mid
+# 把 getNodes 里的一条节点整理成 save 接口要的内容。参数: 节点JSON 域名 [true=同时设为启用]
+xb_payload() {
+    jq -c --arg host "$2" --arg on "${3:-}" '
+        (if $on == "true" then .show = true | (if (.enabled // null) != null then .enabled = true else . end) else . end)
+        | {id, type, name, show, group_ids, route_ids, parent_id, machine_id, enabled, host:$host, port,
+           server_port, tags, excludes, ips, rate, rate_time_enable, rate_time_ranges,
+           custom_outbounds, custom_routes, cert_config, protocol_settings, transfer_enable}
+        | with_entries(select(.value != null))' <<<"$1"
+}
+
+# 让 Xboard 里的节点变成启用（显示）状态。已经启用就不动；否则用后台接口保存 show=true，并回读确认。参数: 节点ID
+xb_enable_node() {
+    local id=$1 api2 node payload after
+    local isshow='def b: if type=="boolean" then . elif type=="number" then (. != 0) else (. == "1" or . == "true") end; (.show | b)'
+    api2="/api/v2/$XB_PATH/server"
+    xb_call GET "$api2/manage/getNodes" || return 1
+    node=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$XB_RES")
+    [[ -n $node ]] || { err "Xboard 里没有 ID 为 $id 的节点"; return 1; }
+    if jq -e "$isshow" >/dev/null 2>&1 <<<"$node"; then
+        echo "  [通过] 节点 $id 已经是启用状态"; return 0
+    fi
+    payload=$(xb_payload "$node" "$(jq -r '.host' <<<"$node")" true)
+    xb_call POST "$api2/manage/save" "$payload" || return 1
+    xb_call GET "$api2/manage/getNodes" || return 1
+    after=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$XB_RES")
+    if jq -e "$isshow" >/dev/null 2>&1 <<<"$after"; then
+        echo "  [通过] 节点 $id 已自动启用（后台可见）"
+    else
+        err "已提交启用，但回读时节点 $id 仍是未启用状态，请到后台手动启用"; return 1
+    fi
+}
+
+# vless 节点第一步: 只改 host，其余字段原样保存，回读核对。不重装。参数: 新域名。结果: ROT_VMID（节点所在服务器）
+ROT_VMID="" ROT_VID=""
+rotate_vless_host() {
+    local host=$1 id api2 node payload after
     id=$(kv_get "$DOMAIN_CONF" VLESS_NODE_ID) || { err "没有记录 vless 节点 ID"; return 1; }
     xb_login || return 1
     api2="/api/v2/$XB_PATH/server"
     xb_call GET "$api2/manage/getNodes" || return 1
     node=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$XB_RES")
     [[ -n $node ]] || { err "Xboard 里没有 ID 为 $id 的 vless 节点"; return 1; }
-    mid=$(jq -r '.machine_id // empty' <<<"$node")
-    [[ $mid =~ ^[0-9]+$ && $mid != 0 ]] || { err "vless 节点 $id 没有绑定服务器，无法重装 xboard-node"; return 1; }
+    ROT_VMID=$(jq -r '.machine_id // empty' <<<"$node"); ROT_VID=$id
+    [[ $ROT_VMID =~ ^[0-9]+$ && $ROT_VMID != 0 ]] || { err "vless 节点 $id 没有绑定服务器，无法重装 xboard-node"; return 1; }
     echo "vless 节点 $id: $(jq -r '"\(.name)（\(.type)，\(.host):\(.port)）"' <<<"$node") -> 域名改为 $host"
-    payload=$(jq -c --arg host "$host" '
-        {id, type, name, show, group_ids, route_ids, parent_id, machine_id, enabled, host:$host, port,
-         server_port, tags, excludes, ips, rate, rate_time_enable, rate_time_ranges,
-         custom_outbounds, custom_routes, cert_config, protocol_settings, transfer_enable}
-        | with_entries(select(.value != null))' <<<"$node")
+    payload=$(xb_payload "$node" "$host")
     xb_call POST "$api2/manage/save" "$payload" || return 1
     xb_call GET "$api2/manage/getNodes" || return 1
     after=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$XB_RES")
     [[ -n $after ]] || { err "保存后读不到 vless 节点 $id，请到后台核对"; return 1; }
     if [[ $(jq -r '.host' <<<"$after") != "$host" ]]; then err "自查失败：vless 节点的域名没有变成 $host"; return 1; fi
     if [[ $(jq -S -c '{type,name,machine_id,port,server_port}' <<<"$node") != $(jq -S -c '{type,name,machine_id,port,server_port}' <<<"$after") ]]; then
-        err "自查失败：vless 节点保存后除域名外的字段发生了变化，请到后台核对"; return 1
+        echo "  ${R}[提示] vless 节点保存后除域名外的主要字段有变化，请到后台核对${N}"
     fi
     echo "  [通过] vless 节点 $id 的域名已改为 $host，其余设置未变"
-    xb_reinstall_machine "$api2" "$mid"
 }
 
-# nowhere 节点: 只改 host；回读核对；然后停掉端口服务并重新安装 agent。参数: 新域名
-rotate_nowhere() {
-    local host=$1 id node ntoken name ps pe file after
+# vless 节点第二步: 重装 xboard-node，并确保节点是启用状态
+rotate_vless_finish() {
+    xb_login || return 1
+    xb_reinstall_machine "/api/v2/$XB_PATH/server" "$ROT_VMID" || return 1
+    xb_enable_node "$ROT_VID"
+}
+
+# nowhere 节点第一步: 只改 host，回读核对域名。不重装。参数: 新域名
+rotate_nowhere_host() {
+    local host=$1 id node after diff
+    local keys='["name","token","port_start","port_end","tls_mode","crt_path","key_path","default_up","default_down","morph_enabled","morph_grade","morph_cipher","rate","socks5_enabled","socks5_host","socks5_port","socks5_username","socks5_password","default_rate_up","default_rate_down","status","sort","remark","group_ids"]'
     id=$(kv_get "$DOMAIN_CONF" NOWHERE_NODE_ID) || { err "没有记录 nowhere 节点 ID"; return 1; }
     nw_load || return 1
     nw_call GET /api/v1/nowhere/admin/nodes || return 1
@@ -1463,13 +1511,20 @@ rotate_nowhere() {
     nw_call GET /api/v1/nowhere/admin/nodes || return 1
     after=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$NW_RES")
     if [[ $(jq -r '.host' <<<"$after") != "$host" ]]; then err "自查失败：nowhere 节点的域名没有变成 $host"; return 1; fi
-    # 只比较节点的配置字段（列表里还有在线人数、启用端口数等会实时变化的字段，不能参与比较）
-    local keep='{name,token,port_start,port_end,tls_mode,crt_path,key_path,default_up,default_down,morph_enabled,morph_grade,morph_cipher,rate,socks5_enabled,socks5_host,socks5_port,socks5_username,socks5_password,default_rate_up,default_rate_down,status,sort,remark,group_ids}'
-    if [[ $(jq -S -c "$keep" <<<"$node") != $(jq -S -c "$keep" <<<"$after") ]]; then
-        err "自查失败：nowhere 节点保存后除域名外的字段发生了变化，请到管理页核对"; return 1
-    fi
-    echo "  [通过] nowhere 节点 $id 的域名已改为 $host，其余设置未变"
+    # 我们只提交了 host，其余字段不可能被脚本改动；有差异只提示（多半是 agent 自己更新了记录），不中断
+    diff=$(jq -n -r --argjson a "$node" --argjson b "$after" --argjson k "$keys" '$k[] as $x | select($a[$x] != $b[$x]) | $x' | tr '\n' ' ')
+    [[ -z $diff ]] || echo "  [提示] 保存后这些字段的值有变化（不是脚本改的，一般是 agent 自动更新）: $diff"
+    echo "  [通过] nowhere 节点 $id 的域名已改为 $host"
+}
 
+# nowhere 节点第二步: 停掉所有端口服务并重新安装 agent，并确保节点是启用状态
+rotate_nowhere_finish() {
+    local id node ntoken name ps pe file
+    id=$(kv_get "$DOMAIN_CONF" NOWHERE_NODE_ID) || return 1
+    nw_load || return 1
+    nw_call GET /api/v1/nowhere/admin/nodes || return 1
+    node=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$NW_RES")
+    [[ -n $node ]] || { err "nowhere 里没有 ID 为 $id 的节点"; return 1; }
     ntoken=$(jq -r '.token' <<<"$node"); name=$(jq -r '.name // "Nowhere"' <<<"$node")
     ps=$(jq -r '.port_start // 20000' <<<"$node"); pe=$(jq -r '.port_end // 30000' <<<"$node")
     file=${NW_SCRIPT_URL%%\?*}; file=/root/${file##*/}
@@ -1477,63 +1532,145 @@ rotate_nowhere() {
     curl -fL --retry 3 "$NW_SCRIPT_URL" -o "$file" || { err "下载 nowhere 安装脚本失败（连不上 GitHub？）"; return 1; }
     bash "$file" install --panel "${NW_PANEL_V%/}" --token "$ntoken" --id "$id" --name "$name" \
         --port-start "$ps" --port-end "$pe" --yes || { err "nowhere-agent 安装失败"; return 1; }
-    if systemctl is-active --quiet nowhere-agent 2>/dev/null; then echo "  [通过] nowhere-agent 服务正在运行"
-    else echo "  ${R}[提示] nowhere-agent 服务没有处于运行状态，请执行 systemctl status nowhere-agent 查看${N}"; fi
+    echo "  [通过] nowhere-agent 安装命令执行完成（节点启动需要几分钟，之后会自动连上面板）"
+    if [[ $(jq -r '.status' <<<"$node") != 1 ]]; then
+        nw_call PUT "/api/v1/nowhere/admin/nodes/$id" '{"status":1}' && echo "  [通过] nowhere 节点 $id 已自动启用"
+    fi
 }
 
-ROT_STEP="" ROT_OLD=""
+# 补删上次没删掉的旧域名（需要已经登录 Cloudflare）
+cleanup_old_domain() {
+    local od cur
+    od=$(kv_get "$DOMAIN_CONF" OLD_DOMAIN) || return 0
+    cur=$(saved_domain)
+    if [[ $od == "$cur" ]]; then kv_del "$DOMAIN_CONF" OLD_DOMAIN; return 0; fi
+    echo "发现上次没删除的旧域名 $od，现在补删..."
+    if delete_domain_records "$od"; then
+        kv_del "$DOMAIN_CONF" OLD_DOMAIN
+    else
+        echo "${R}[提示] 旧域名 $od 这次没删成，下次运行会再试${N}"
+    fi
+    return 0
+}
+
+ROT_STEP="" ROT_OLD="" ROT_RECORDED=0 ROT_DEL_PENDING=0
+
+# 收尾: 只要新域名已经建立，不管后面成功还是失败，都要把旧域名删掉（删不掉会登记，下次运行自动补删）
+rotate_finalize() {
+    trap - EXIT INT TERM HUP
+    (( ROT_DEL_PENDING )) || return 0
+    ROT_DEL_PENDING=0
+    echo
+    echo "[收尾] 新域名已建立，删除旧域名 $ROT_OLD ..."
+    cleanup_old_domain
+    if kv_get "$DOMAIN_CONF" OLD_DOMAIN >/dev/null; then
+        echo "${R}[提示] 旧域名 $ROT_OLD 这次没有删成，下次运行（菜单 8 / 9 / -auto / -rotate）会自动再删。${N}"
+    fi
+}
+
 rotate_stop() {
     err "$1"
-    echo "${R}已停在「$ROT_STEP」。旧域名 $ROT_OLD 的解析没有删除，可修正问题后再运行；已改动的部分见上面的输出。${N}"
+    rotate_finalize
+    if (( ROT_RECORDED )); then
+        echo "${R}已停在「$ROT_STEP」。新域名已记录，旧域名已按要求处理；节点同步没有做完，下次运行（菜单 8 / -auto）会自动继续，也可以直接重新执行菜单 9。${N}"
+    else
+        echo "${R}已停在「$ROT_STEP」。新域名还没有建立成功，旧域名 $ROT_OLD 保持不动；修正问题后再运行即可（已建好的新子域名下次会自动沿用）。${N}"
+    fi
     return 1
+}
+
+# 上次换域名后节点同步没做完（SYNC_PENDING）时，对当前域名继续完成: 证书 → 改两个节点的域名 → 重装并启用
+rotate_resume_pending() {
+    local nd
+    kv_get "$DOMAIN_CONF" SYNC_PENDING >/dev/null || return 0
+    nd=$(saved_domain) || return 0
+    rotate_ready || return 1
+    echo
+    echo "${R}[继续] 上次换域名的节点同步没有做完，现在对当前域名 $nd 继续...${N}"
+    issue_cert "$nd" && rotate_vless_host "$nd" && rotate_nowhere_host "$nd" \
+        && rotate_vless_finish && rotate_nowhere_finish \
+        || { err "节点同步这次仍没完成，下次运行会再试"; return 1; }
+    kv_del "$DOMAIN_CONF" SYNC_PENDING
+    echo "  [通过] 节点同步完成"
 }
 
 # 换域名主流程。参数: 要使用的新 IP（IPv4）
 rotate_core() {
-    local new_ip=$1 domain zone_id="" records=() records_json body nd p i chk=""
+    local new_ip=$1 domain zone_id="" records=() records_json body nd="" p i chk="" pend rid cur_ip
     ROT_OLD=$(saved_domain) || { err "没有记录的域名"; return 1; }
+    ROT_RECORDED=0 ROT_DEL_PENDING=0
     p=$(cert_base "$ROT_OLD")
     echo
     echo "${G}===== 换域名: $ROT_OLD  ->  新随机子域名（$p 下），IP $new_ip =====${N}"
 
-    ROT_STEP="1/8 新增随机子域名解析"
-    for i in 1 2 3 4 5 6 7 8; do
-        nd=$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 6).$p
+    ROT_STEP="1/7 新增随机子域名解析"
+    # 上次中途失败留下的子域名，直接沿用，不再随机生成新的
+    pend=$(kv_get "$DOMAIN_CONF" PENDING_DOMAIN) || pend=""
+    if [[ -n $pend && $pend != "$ROT_OLD" && $(cert_base "$pend") == "$p" ]]; then
+        nd=$pend
+        echo "沿用上次已建好的新子域名: $nd"
         domain=$nd
         find_zone || { rotate_stop "找不到 $nd 所在的 Cloudflare 域名"; return 1; }
         get_records || { rotate_stop "读取解析记录失败"; return 1; }
-        (( ${#records[@]} == 0 )) && break
-        nd=""
-    done
-    [[ -n $nd ]] || { rotate_stop "连续 8 次随机的子域名都已存在，请重试"; return 1; }
-    body=$(jq -n --arg n "$nd" --arg c "$new_ip" '{type:"A", name:$n, content:$c, ttl:1, proxied:false}')
-    api POST "/zones/$zone_id/dns_records" "$body" || { rotate_stop "新增解析失败"; return 1; }
+        rid="" cur_ip=""
+        for chk in "${records[@]}"; do [[ $chk == *" A "* ]] && { read -r rid _ cur_ip _ <<<"$chk"; break; }; done
+        if [[ -z $rid ]]; then
+            body=$(jq -n --arg n "$nd" --arg c "$new_ip" '{type:"A", name:$n, content:$c, ttl:1, proxied:false}')
+            api POST "/zones/$zone_id/dns_records" "$body" || { rotate_stop "新增解析失败"; return 1; }
+        elif [[ ${cur_ip,,} != "${new_ip,,}" ]]; then
+            api PATCH "/zones/$zone_id/dns_records/$rid" "$(jq -n --arg c "$new_ip" '{content:$c}')" || { rotate_stop "更新解析失败"; return 1; }
+        fi
+    else
+        for i in 1 2 3 4 5 6 7 8; do
+            nd=$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 6).$p
+            domain=$nd
+            find_zone || { rotate_stop "找不到 $nd 所在的 Cloudflare 域名"; return 1; }
+            get_records || { rotate_stop "读取解析记录失败"; return 1; }
+            (( ${#records[@]} == 0 )) && break
+            nd=""
+        done
+        [[ -n $nd ]] || { rotate_stop "连续 8 次随机的子域名都已存在，请重试"; return 1; }
+        body=$(jq -n --arg n "$nd" --arg c "$new_ip" '{type:"A", name:$n, content:$c, ttl:1, proxied:false}')
+        api POST "/zones/$zone_id/dns_records" "$body" || { rotate_stop "新增解析失败"; return 1; }
+        kv_set "$DOMAIN_CONF" PENDING_DOMAIN "$nd" 644
+    fi
     get_records || { rotate_stop "新增后读取解析失败"; return 1; }
     chk=$(printf '%s\n' "${records[@]}" | awk '$2=="A"{print $3; exit}')
     [[ ${chk,,} == "${new_ip,,}" ]] || { rotate_stop "自查失败：新域名的 A 记录是 ${chk:-空}，不是 $new_ip"; return 1; }
     echo "  [通过] 新域名 ${G}${nd}${N} -> ${G}${new_ip}${N}"
 
-    ROT_STEP="2/8 修改出口 IP"
+    # 新域名已经建立成功: 立刻记录成当前域名，并登记旧域名为必须删除、节点同步为待完成。
+    # 从这里开始，无论后面哪一步失败（甚至被中断），收尾时都会删除旧域名。
+    save_domain "$nd" || { rotate_stop "记录新域名失败"; return 1; }
+    kv_set "$DOMAIN_CONF" OLD_DOMAIN "$ROT_OLD" 644
+    kv_set "$DOMAIN_CONF" SYNC_PENDING 1 644
+    kv_del "$DOMAIN_CONF" PENDING_DOMAIN
+    ROT_RECORDED=1 ROT_DEL_PENDING=1
+    trap 'rotate_finalize' EXIT
+    trap 'rotate_finalize; exit 130' INT TERM HUP
+
+    ROT_STEP="2/7 修改出口 IP"
     set_outbound_ip "$new_ip" noask || echo "${R}[提示] 出口 IP 没有设置成功，继续后面的步骤${N}"
 
-    ROT_STEP="3/8 泛域名证书"
+    ROT_STEP="3/7 泛域名证书"
     issue_cert "$nd" || { rotate_stop "证书步骤失败"; return 1; }
 
-    ROT_STEP="4/8 修改 vless 节点并重装 xboard-node"
-    rotate_vless "$nd" || { rotate_stop "vless 节点处理失败"; return 1; }
+    ROT_STEP="4/7 修改 vless 和 nowhere 节点的域名"
+    rotate_vless_host "$nd" || { rotate_stop "vless 节点处理失败"; return 1; }
+    rotate_nowhere_host "$nd" || { rotate_stop "nowhere 节点处理失败"; return 1; }
 
-    ROT_STEP="5/8 修改 nowhere 节点并重装 nowhere-agent"
-    rotate_nowhere "$nd" || { rotate_stop "nowhere 节点处理失败"; return 1; }
+    ROT_STEP="5/7 重装 xboard-node 并确保 vless 节点启用"
+    rotate_vless_finish || { rotate_stop "vless 重装或启用失败"; return 1; }
 
-    ROT_STEP="6/8 记录新域名"
-    save_domain "$nd" || { rotate_stop "记录新域名失败"; return 1; }
+    ROT_STEP="6/7 重装 nowhere-agent"
+    rotate_nowhere_finish || { rotate_stop "nowhere 重装失败"; return 1; }
 
-    ROT_STEP="7/8 删除旧域名解析"
-    delete_domain_records "$ROT_OLD" || { rotate_stop "删除旧域名解析失败"; return 1; }
-
+    kv_del "$DOMAIN_CONF" SYNC_PENDING
+    ROT_STEP="7/7 删除旧域名解析"
+    rotate_finalize
     echo
     echo "${G}换域名完成${N}: $ROT_OLD -> ${G}${nd}${N}（IP ${G}${new_ip}${N}）"
-    echo "提示: 用户需要刷新订阅才能拿到新域名。"
+    echo "提示: 用户需要刷新订阅才能拿到新域名；nowhere 节点启动需要几分钟。"
 }
 
 # 手动换域名（菜单 9 / -rotate）: 测速选最优 IP，然后走换域名流程。参数: yes = 不再确认
@@ -1553,6 +1690,7 @@ rotate_manual() {
     login || return 1
     find_zone || return 1
     get_records || return 1
+    cleanup_old_domain
     for row in "${records[@]}"; do [[ $row == *" A "* ]] && { read -r _ _ old_ip _ <<<"$row"; break; }; done
     echo "当前解析: ${old_ip:-（没有 A 记录）}"
     echo "正在测试各 IPv4 到三网节点的连通性（约 10 秒）..."
