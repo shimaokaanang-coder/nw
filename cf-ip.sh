@@ -730,8 +730,10 @@ issue_cert() {
     [[ $EUID -eq 0 ]] || { err "申请证书需要 root 权限"; return 1; }
     command -v openssl >/dev/null || { err "请先安装 openssl"; return 1; }
     p=$(cert_base "$d")
+    CERT_RESULT=""
     if cert_covers "$d" "$p"; then
         echo "  [通过] 现有泛域名证书（*.$p）已覆盖 $d 且有效期充足，不需要重新申请"
+        CERT_RESULT="已有泛域名证书（*.$p）覆盖，无需申请"
         return 0
     fi
     login || return 1
@@ -751,6 +753,7 @@ issue_cert() {
     rc=${PIPESTATUS[0]}
     if (( rc == 2 )); then
         echo "该域名已有未到期的证书，直接使用现有证书"
+        CERT_RESULT="沿用 acme.sh 里未到期的泛域名证书"
     elif (( rc != 0 )); then
         err "证书申请失败，保存目录里的原文件没有改动。可能原因:"
         if grep -qiE 'no longer recommended|really ?want to use' "$alog"; then
@@ -812,6 +815,7 @@ issue_cert() {
         echo "  ${R}[失败] 没有找到自动续签的定时任务${N}"; bad=1
     fi
     (( bad )) && { err "证书自查未全部通过，请检查上面的失败项"; return 1; }
+    [[ -n $CERT_RESULT && $CERT_RESULT == 沿用* ]] || CERT_RESULT="已申请泛域名证书（*.$p）"
     echo "${G}SSL 证书申请完成${N}"
 }
 
@@ -1221,8 +1225,13 @@ auto_change() {
     # 4. 选最优: 连通数最多；并列时优先当前解析的 IP，其次当前默认出口，再其次靠前的
     if ! pick_best; then
         echo "${R}[提示] 没有可用的连通 IP：所有 IPv4 到三网节点都不通（至少要通 ${AUTO_MIN_OK} 个）。解析和出口 IP 都没有改动。${N}"
+        tg_alert_once NOUSABLE 6 "🚨 $(tg_name) 所有 IP 都不通
+所有 IPv4 到 ${total} 个三网节点都连不上，无法自动换域名，需要你处理。
+当前域名：$domain
+时间：$(tg_now)"
         return 2
     fi
+    kv_get "$DOMAIN_CONF" TG_LAST_NOUSABLE >/dev/null && kv_del "$DOMAIN_CONF" TG_LAST_NOUSABLE
 
     # 5. 当前解析的 IP 对所有节点都不通: 等一会儿复测，仍然全部不通就判定被封，换域名
     oi=-1
@@ -1232,9 +1241,17 @@ auto_change() {
         sleep "$AUTO_RETEST_SECS"
         probe_counts || return 1
         if (( OKC[oi] == 0 )); then
-            pick_best || { echo "${R}[提示] 复测后没有可用的连通 IP，没有改动。${N}"; return 2; }
+            pick_best || {
+                echo "${R}[提示] 复测后没有可用的连通 IP，没有改动。${N}"
+                tg_alert_once NOUSABLE 6 "🚨 $(tg_name) 所有 IP 都不通
+所有 IPv4 到 ${total} 个三网节点都连不上，无法自动换域名，需要你处理。
+当前域名：$domain
+时间：$(tg_now)"
+                return 2
+            }
             echo "复测仍然全部不通，判定 IP 被封，开始换域名"
             if rotate_ready; then
+                ROT_REASON="当前解析 IP $old_ip 对 ${total} 个节点全部不通（已复测）" ROT_OLD_IP=$old_ip
                 rotate_core "${IPS[$pick]}"; return $?
             fi
             echo "${R}[提示] 缺少换域名所需的记录，这次只更换解析 IP（到菜单 4 记录后才会换域名）${N}"
@@ -1271,6 +1288,170 @@ auto_change() {
     set_outbound_ip "$new_ip" noask || return 1
     echo
     echo "${G}自动更换完成${N}: $domain -> ${G}${new_ip}${N}"
+}
+
+# ---------- 10. Telegram 推送（换域名结果、无可用 IP 提醒）----------
+TG_API_BASE=${TG_API_BASE:-https://api.telegram.org}
+TG_TOKEN_V="" TG_CHAT_V="" TG_RES=""
+TG_RETRY_WAIT=${TG_RETRY_WAIT:-2}
+
+# 读取已保存的机器人 token 和 chat ID。没设置返回 1
+tg_load() {
+    TG_TOKEN_V=$(kv_get "$CRED_FILE" TG_TOKEN) && TG_CHAT_V=$(kv_get "$CRED_FILE" TG_CHAT) || { TG_TOKEN_V="" TG_CHAT_V=""; return 1; }
+}
+
+tg_name() { kv_get "$DOMAIN_CONF" TG_NAME || hostname; }
+
+# 调用 Telegram Bot API。参数: 方法 [curl 额外参数]；使用 TG_TOKEN_V，结果放在 TG_RES。token 通过权限 600 的临时配置文件传给 curl，不出现在进程列表里
+tg_call() {
+    local method=$1 cf; shift
+    cf=$(mktemp) || return 1
+    chmod 600 "$cf"
+    printf 'url = "%s/bot%s/%s"\n' "${TG_API_BASE%/}" "$TG_TOKEN_V" "$method" > "$cf"
+    TG_RES=$(curl -sS --max-time 15 -K "$cf" "$@" 2>&1)
+    rm -f "$cf"
+    jq -e '.ok == true' >/dev/null 2>&1 <<<"$TG_RES"
+}
+
+# 发送一条文本（纯文本，不解析格式）。失败只提示，绝不影响主流程。没设置推送时什么都不做
+tg_send() {
+    local text=$1 i
+    [[ -n $TG_TOKEN_V && -n $TG_CHAT_V ]] || tg_load || return 0
+    for i in 1 2 3; do
+        if tg_call sendMessage --data-urlencode "chat_id=$TG_CHAT_V" --data-urlencode "text=$text" -d disable_web_page_preview=true; then
+            echo "  [通过] 已推送到 Telegram"; return 0
+        fi
+        (( i < 3 )) && sleep "$TG_RETRY_WAIT"
+    done
+    echo "${R}[提示] Telegram 推送失败: $(jq -r '.description // empty' <<<"$TG_RES" 2>/dev/null | head -c 120)（不影响换域名）${N}"
+    return 1
+}
+
+# 同一类提醒在若干小时内只推一次。参数: 键 小时数 文本
+tg_alert_once() {
+    local key=$1 hours=$2 text=$3 last now
+    tg_load || return 0
+    last=$(kv_get "$DOMAIN_CONF" "TG_LAST_$key") || last=0
+    now=$(date +%s)
+    (( now - last >= hours * 3600 )) || { echo "（Telegram 提醒 $hours 小时内已推送过，这次不重复推送）"; return 0; }
+    tg_send "$text" && kv_set "$DOMAIN_CONF" "TG_LAST_$key" "$now" 644
+    return 0
+}
+
+tg_now() { date '+%Y-%m-%d %H:%M %Z'; }
+
+# 换域名结果推送。参数: ok | fail
+ROT_REASON="" ROT_OLD_IP="" ROT_NEW_IP="" ROT_ERR="" CERT_RESULT="" ST_VLESS="未执行" ST_NOWHERE="未执行"
+tg_notify_rotate() {
+    local kind=$1 name nd od msg
+    tg_load || return 0
+    name=$(tg_name)
+    nd=$(saved_domain 2>/dev/null)
+    if (( ROT_RECORDED )); then
+        if kv_get "$DOMAIN_CONF" OLD_DOMAIN >/dev/null; then od="没有删成（下次运行会自动补删）"; else od="已删除"; fi
+    else
+        nd="（还没有建立成功）"; od="保持不动"
+    fi
+    if [[ $kind == ok ]]; then msg="🔄 $name 已换域名"; else msg="⚠️ $name 换域名没有完全成功"; fi
+    msg+=$'\n'"原因：${ROT_REASON:-换域名}"
+    [[ -n $ROT_OLD_IP ]] && msg+=$'\n'"原解析 IP：$ROT_OLD_IP"
+    msg+=$'\n'"旧域名：$ROT_OLD（$od）"
+    msg+=$'\n'"新域名：$nd"
+    [[ -n $ROT_NEW_IP ]] && msg+=$'\n'"新 IP：$ROT_NEW_IP"
+    msg+=$'\n'"证书：${CERT_RESULT:-未执行}"
+    msg+=$'\n'"vless：$ST_VLESS"
+    msg+=$'\n'"nowhere：$ST_NOWHERE"
+    if [[ $kind == ok ]]; then
+        msg+=$'\n'"提示：用户需刷新订阅；nowhere 节点启动需要几分钟"
+    else
+        msg+=$'\n'"停在：${ROT_STEP}"
+        [[ -n $ROT_ERR ]] && msg+=$'\n'"原因说明：$ROT_ERR"
+        if kv_get "$DOMAIN_CONF" SYNC_PENDING >/dev/null; then msg+=$'\n'"节点同步没做完，下次运行 -auto 会自动继续"; fi
+    fi
+    msg+=$'\n'"时间：$(tg_now)"
+    tg_send "$msg"
+    return 0
+}
+
+# 菜单 10: Telegram 推送设置
+tg_setup() {
+    local token chat name how bot upd ans
+    read -rsp "请输入机器人 token（来自 @BotFather；建议用专门通知的机器人，不要用群验证机器人；直接回车取消）: " token; echo
+    token=$(echo "$token" | tr -d '[:space:]')
+    [[ -n $token ]] || { echo "已取消"; return 0; }
+    TG_TOKEN_V=$token
+    if ! tg_call getMe; then
+        err "token 无效或连不上 Telegram: $(jq -r '.description // empty' <<<"$TG_RES" 2>/dev/null | head -c 100)"; TG_TOKEN_V=""; return 1
+    fi
+    bot=$(jq -r '.result.username // "?"' <<<"$TG_RES")
+    echo "机器人: @$bot"
+    echo "怎么获得 chat ID？"
+    echo "  1. 手动输入（推荐。个人用数字 ID，可向 @userinfobot 发消息获得；群聊是负数）"
+    echo "  2. 自动识别（先给这个机器人发一句话；群聊要先把机器人拉进群并在群里发一句话）"
+    read -rp "请选择 [1]: " how
+    chat=""
+    if [[ $how == 2 ]]; then
+        if tg_call getWebhookInfo && [[ -n $(jq -r '.result.url // empty' <<<"$TG_RES") ]]; then
+            echo "${R}这个机器人设置了 webhook，不能自动识别（会影响它原来的功能），请手动输入${N}"
+        elif tg_call getUpdates -d limit=20; then
+            upd=$(jq -r '[.result[] | (.message // .channel_post // .my_chat_member) | select(.chat) | .chat] | last // empty | "\(.id)|\(.title // .username // .first_name // "")|\(.type)"' <<<"$TG_RES")
+            if [[ -n $upd ]]; then
+                echo "识别到: ${upd#*|}  ID: ${upd%%|*}"
+                confirm "使用这个 chat ID 吗？" && chat=${upd%%|*}
+            else
+                echo "没有读到消息。请先给机器人发一句话，再重新进入设置"
+            fi
+        else
+            echo "${R}读取失败: $(jq -r '.description // empty' <<<"$TG_RES" 2>/dev/null | head -c 100)${N}"
+        fi
+    fi
+    if [[ -z $chat ]]; then
+        read -rp "请输入 chat ID（直接回车取消）: " chat
+        chat=$(echo "$chat" | tr -d '[:space:]')
+        [[ -n $chat ]] || { echo "已取消"; TG_TOKEN_V=""; return 0; }
+    fi
+    [[ $chat =~ ^-?[0-9]+$ || $chat =~ ^@[A-Za-z0-9_]+$ ]] || { err "chat ID 格式不对（数字，或 @频道名）"; TG_TOKEN_V=""; return 1; }
+    read -rp "服务器名称（推送里显示，直接回车 = $(hostname)）: " name
+    name=$(echo "$name" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    TG_CHAT_V=$chat
+    if tg_send "✅ Telegram 推送设置成功
+服务器：${name:-$(hostname)}
+时间：$(tg_now)"; then
+        kv_set "$CRED_FILE" TG_TOKEN "$token" 600 && kv_set "$CRED_FILE" TG_CHAT "$chat" 600 || { err "保存失败"; return 1; }
+        if [[ -n $name ]]; then kv_set "$DOMAIN_CONF" TG_NAME "$name" 644; else kv_del "$DOMAIN_CONF" TG_NAME; fi
+        echo "已保存。以后换域名、所有 IP 都不通时会推送到这个机器人（token 保存在 $CRED_FILE，权限 600）"
+    else
+        err "测试消息没发送成功，没有保存。请检查 token、chat ID，群聊还要确认机器人已经在群里"
+        TG_TOKEN_V="" TG_CHAT_V=""
+        return 1
+    fi
+}
+
+tg_menu() {
+    local c
+    need_tools || return 1
+    while true; do
+        echo
+        if tg_load; then
+            echo "Telegram 推送: ${G}已设置${N}（chat ID $TG_CHAT_V，服务器名称 $(tg_name)）"
+        else
+            echo "Telegram 推送: 未设置"
+        fi
+        echo "  1. 设置或修改"
+        echo "  2. 发送测试消息"
+        echo "  3. 删除设置"
+        echo "  0. 返回"
+        read -rp "请选择 [0-3]: " c || return 0
+        case $c in
+            1) tg_setup ;;
+            2) if tg_load; then tg_send "🔔 测试消息
+服务器：$(tg_name)
+时间：$(tg_now)"; else echo "还没有设置"; fi ;;
+            3) if confirm "确认删除 Telegram 推送设置？"; then kv_del "$CRED_FILE" TG_TOKEN; kv_del "$CRED_FILE" TG_CHAT; kv_del "$DOMAIN_CONF" TG_NAME; echo "已删除"; fi ;;
+            0|"") return 0 ;;
+            *) echo "输入无效" ;;
+        esac
+    done
 }
 
 # ---------- 9. 换域名（IP 被封时: 新随机子域名 → 泛域名证书 → 改 vless / nowhere 节点并重装 → 删旧域名）----------
@@ -1570,14 +1751,20 @@ rotate_finalize() {
 
 rotate_stop() {
     err "$1"
+    ROT_ERR=$1
     rotate_finalize
     if (( ROT_RECORDED )); then
         echo "${R}已停在「$ROT_STEP」。新域名已记录，旧域名已按要求处理；节点同步没有做完，下次运行（菜单 8 / -auto）会自动继续，也可以直接重新执行菜单 9。${N}"
     else
         echo "${R}已停在「$ROT_STEP」。新域名还没有建立成功，旧域名 $ROT_OLD 保持不动；修正问题后再运行即可（已建好的新子域名下次会自动沿用）。${N}"
     fi
+    tg_notify_rotate fail
     return 1
 }
+
+# 被中断 / 异常退出时: 同样收尾（删旧域名）并推送
+rotate_interrupted() { trap - EXIT INT TERM HUP; rotate_stop "脚本被中断（收到终止信号）"; exit 130; }
+rotate_on_exit() { trap - EXIT INT TERM HUP; (( ROT_DEL_PENDING )) && rotate_stop "脚本异常退出"; return 0; }
 
 # 上次换域名后节点同步没做完（SYNC_PENDING）时，对当前域名继续完成: 证书 → 改两个节点的域名 → 重装并启用
 rotate_resume_pending() {
@@ -1592,13 +1779,18 @@ rotate_resume_pending() {
         || { err "节点同步这次仍没完成，下次运行会再试"; return 1; }
     kv_del "$DOMAIN_CONF" SYNC_PENDING
     echo "  [通过] 节点同步完成"
+    tg_send "✅ $(tg_name) 上次没做完的节点同步已完成
+当前域名：$nd
+vless：已改域名并重装，已启用
+nowhere：已改域名并重装（启动需几分钟）
+时间：$(tg_now)"
 }
 
 # 换域名主流程。参数: 要使用的新 IP（IPv4）
 rotate_core() {
     local new_ip=$1 domain zone_id="" records=() records_json body nd="" p i chk="" pend rid cur_ip
     ROT_OLD=$(saved_domain) || { err "没有记录的域名"; return 1; }
-    ROT_RECORDED=0 ROT_DEL_PENDING=0
+    ROT_RECORDED=0 ROT_DEL_PENDING=0 ROT_ERR="" CERT_RESULT="" ST_VLESS="未执行" ST_NOWHERE="未执行" ROT_NEW_IP=$new_ip
     p=$(cert_base "$ROT_OLD")
     echo
     echo "${G}===== 换域名: $ROT_OLD  ->  新随机子域名（$p 下），IP $new_ip =====${N}"
@@ -1646,8 +1838,8 @@ rotate_core() {
     kv_set "$DOMAIN_CONF" SYNC_PENDING 1 644
     kv_del "$DOMAIN_CONF" PENDING_DOMAIN
     ROT_RECORDED=1 ROT_DEL_PENDING=1
-    trap 'rotate_finalize' EXIT
-    trap 'rotate_finalize; exit 130' INT TERM HUP
+    trap 'rotate_on_exit' EXIT
+    trap 'rotate_interrupted' INT TERM HUP
 
     ROT_STEP="2/7 修改出口 IP"
     set_outbound_ip "$new_ip" noask || echo "${R}[提示] 出口 IP 没有设置成功，继续后面的步骤${N}"
@@ -1656,14 +1848,18 @@ rotate_core() {
     issue_cert "$nd" || { rotate_stop "证书步骤失败"; return 1; }
 
     ROT_STEP="4/7 修改 vless 和 nowhere 节点的域名"
-    rotate_vless_host "$nd" || { rotate_stop "vless 节点处理失败"; return 1; }
-    rotate_nowhere_host "$nd" || { rotate_stop "nowhere 节点处理失败"; return 1; }
+    rotate_vless_host "$nd" || { ST_VLESS="改域名失败"; rotate_stop "vless 节点处理失败"; return 1; }
+    ST_VLESS="已改域名，待重装"
+    rotate_nowhere_host "$nd" || { ST_NOWHERE="改域名失败"; rotate_stop "nowhere 节点处理失败"; return 1; }
+    ST_NOWHERE="已改域名，待重装"
 
     ROT_STEP="5/7 重装 xboard-node 并确保 vless 节点启用"
-    rotate_vless_finish || { rotate_stop "vless 重装或启用失败"; return 1; }
+    rotate_vless_finish || { ST_VLESS="重装或启用失败"; rotate_stop "vless 重装或启用失败"; return 1; }
+    ST_VLESS="已改域名并重装，已启用"
 
     ROT_STEP="6/7 重装 nowhere-agent"
-    rotate_nowhere_finish || { rotate_stop "nowhere 重装失败"; return 1; }
+    rotate_nowhere_finish || { ST_NOWHERE="重装失败"; rotate_stop "nowhere 重装失败"; return 1; }
+    ST_NOWHERE="已改域名并重装（启动需几分钟）"
 
     kv_del "$DOMAIN_CONF" SYNC_PENDING
     ROT_STEP="7/7 删除旧域名解析"
@@ -1671,6 +1867,8 @@ rotate_core() {
     echo
     echo "${G}换域名完成${N}: $ROT_OLD -> ${G}${nd}${N}（IP ${G}${new_ip}${N}）"
     echo "提示: 用户需要刷新订阅才能拿到新域名；nowhere 节点启动需要几分钟。"
+    trap - EXIT INT TERM HUP
+    tg_notify_rotate ok
 }
 
 # 手动换域名（菜单 9 / -rotate）: 测速选最优 IP，然后走换域名流程。参数: yes = 不再确认
@@ -1710,6 +1908,7 @@ rotate_manual() {
     if [[ $yes != yes ]]; then
         confirm "确认换域名？（新增随机子域名 → 泛域名证书 → 改 vless 和 nowhere 节点并重装 → 最后删除旧域名 $domain）" || { echo "已取消"; return 0; }
     fi
+    ROT_REASON="手动换域名" ROT_OLD_IP=$old_ip
     rotate_core "$new_ip"
 }
 
@@ -1717,6 +1916,9 @@ rotate_manual() {
 case ${1:-} in
     -auto|--auto|auto) auto_change; exit $? ;;
     -rotate|--rotate) rotate_manual yes; exit $? ;;
+    -tg-test|--tg-test) need_tools || exit 1; if tg_load; then tg_send "🔔 测试消息
+服务器：$(tg_name)
+时间：$(tg_now)"; exit $?; else echo "还没有设置 Telegram 推送，请先在菜单 10 设置"; exit 1; fi ;;
 esac
 
 # ---------- 主菜单 ----------
@@ -1734,8 +1936,9 @@ while true; do
     echo "7. Xboard 一键添加服务器和节点（复制节点 $XB_TEMPLATE_ID）"
     echo "8. 自动更换IP（改解析 + 改出口IP，无需确认；也可用 bash cf-ip.sh -auto）"
     echo "9. 换域名（新随机子域名 + 泛域名证书 + 改 vless / nowhere 节点并重装 + 删旧域名；也可用 bash cf-ip.sh -rotate）"
+    echo "10. Telegram 推送设置（换域名结果、所有 IP 都不通时推送到你的机器人）"
     echo "0. 退出"
-    read -rp "请选择 [0-9]: " choice || exit 0
+    read -rp "请选择 [0-10]: " choice || exit 0
     echo
     case $choice in
         1) enable_bbr ;;
@@ -1747,6 +1950,7 @@ while true; do
         7) add_xboard_quick ;;
         8) auto_change ;;
         9) rotate_manual ;;
+        10) tg_menu ;;
         0) exit 0 ;;
         *) echo "输入无效，请重新选择"; continue ;;
     esac
