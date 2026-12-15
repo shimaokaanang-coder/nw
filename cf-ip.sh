@@ -986,6 +986,36 @@ xb_wait_machine() {
     return 1
 }
 
+# 把新节点排到最后（排序值 = 现有最大值 + 1）。任何失败都只提示，绝不影响后面的流程
+xb_sort_last() {
+    local id=$1 api2 nodes node target cur payload
+    api2="/api/v2/$XB_PATH/server"
+    {
+        xb_call GET "$api2/manage/getNodes" || return 1
+        nodes=$XB_RES
+    } 2>/dev/null || return 1
+    node=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$nodes")
+    [[ -n $node ]] || return 1
+    target=$(jq -r --argjson id "$id" '([.data[]? | select(.id != $id) | (.sort // 0 | tonumber? // 0)] | max // 0) + 1' <<<"$nodes")
+    [[ $target =~ ^[0-9]+$ ]] || return 1
+    cur=$(jq -r '(.sort // 0) | tostring' <<<"$node")
+    [[ $cur == "$target" ]] && return 0
+    # 做法 1: 保存节点时带上 sort
+    payload=$(xb_payload "$node" "$(jq -r '.host' <<<"$node")" | jq -c --argjson s "$target" '.sort = $s')
+    if xb_call POST "$api2/manage/save" "$payload" 2>/dev/null \
+       && xb_call GET "$api2/manage/getNodes" 2>/dev/null \
+       && [[ $(jq -r --argjson id "$id" '.data[]? | select(.id==$id) | (.sort // 0) | tostring' <<<"$XB_RES") == "$target" ]]; then
+        return 0
+    fi
+    # 做法 2: 面板自带的排序接口
+    if xb_call POST "$api2/manage/sort" "$(jq -nc --argjson id "$id" --argjson o "$target" '[{id:$id, order:$o}]')" 2>/dev/null \
+       && xb_call GET "$api2/manage/getNodes" 2>/dev/null \
+       && [[ $(jq -r --argjson id "$id" '.data[]? | select(.id==$id) | (.sort // 0) | tostring' <<<"$XB_RES") == "$target" ]]; then
+        return 0
+    fi
+    return 1
+}
+
 add_xboard_quick() {
     local pre_host=$1
     local api2 nodes_json tpl ttype mname node_name node_host mid mcmd cmd before after_json newids newid
@@ -1053,6 +1083,11 @@ add_xboard_quick() {
     fi
     newid=$(jq -r '.[0]' <<<"$newids")
     echo "已新建节点: ID $newid ($node_name)"
+    if xb_sort_last "$newid"; then
+        echo "  [通过] 新节点已排到最后"
+    else
+        echo "  [提示] 排序没有设置成功（不影响使用），需要时请到后台手动调整节点 $newid 的排序"
+    fi
 
     # 5. 自查: 重新读取，核对名称、域名、绑定，以及其余设置是否与模板一致
     echo "正在自查..."
