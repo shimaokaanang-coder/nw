@@ -268,16 +268,82 @@ add_record() {
 }
 
 # ---------- 3. 更改解析 ----------
+# 菜单 3 选 2（修改其他域名）改完解析后的步骤。参数: 域名 IP
+after_other() {
+    local d=$1 ip=$2 sd ans def
+    echo
+    if sd=$(saved_domain 2>/dev/null) && [[ $sd != "$d" ]]; then
+        def=n; read -rp "是否把 ${d} 记录为当前域名？（现在记录的是 ${sd}；记录后 -auto / -rotate 会针对新域名）[y/N]: " ans
+    elif [[ $sd == "$d" ]]; then
+        def=y; ans=""; echo "$d 已经是记录的域名"
+    else
+        def=y; read -rp "是否把 ${d} 记录为当前域名？（目前还没有记录）[Y/n]: " ans
+    fi
+    if [[ $def == y && $ans != [nN] ]] || [[ $def == n && $ans == [yY] ]]; then
+        save_domain "$d" && echo "已记录当前域名: $d"
+    else
+        echo "不记录，记录的域名保持不变"
+    fi
+    echo
+    confirm "请确认: ${d} 就是这台服务器本身吗？确认后继续出口 IP、证书、节点" || { echo "已结束，没有继续后面的步骤"; return 0; }
+    if in_list "$ip" "${IPS[@]}"; then
+        set_outbound_ip "$ip"
+    else
+        echo "新 IP $ip 不是本机网卡上的 IP，已跳过出口 IP 设置"
+    fi
+    echo
+    if confirm "是否申请泛域名 SSL 证书（覆盖 $d 所在的整个主域名，已有覆盖它的有效证书会直接跳过；保存到 $CERT_DIR，自动续签）？"; then
+        issue_cert "$d"
+    fi
+    echo
+    if confirm "是否在 Xboard 新增节点？（复制节点 $XB_TEMPLATE_ID，节点域名用 $d）"; then
+        add_xboard_quick "$d"
+    fi
+}
+
+# 选择新 IP: 可以输入列表序号，也可以直接输入任意 IPv4 / IPv6（用于脚本读不到真实 IP 的服务器，如 AWS）
+choose_ip_any() {
+    local n
+    echo
+    show_ips "$@"
+    while true; do
+        read -rp "请输入 IP 的序号，或直接输入 IP 地址（0 返回菜单）: " n || return 1
+        n=$(echo "$n" | tr -d '[:space:]')
+        [[ $n == 0 || -z $n ]] && return 1
+        if [[ $n =~ ^[1-9][0-9]*$ ]] && (( n <= ${#IPS[@]} )); then
+            new_ip=${IPS[$((n-1))]}; break
+        elif [[ $n =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && ! [[ $n =~ (^|\.)(25[6-9]|2[6-9][0-9]|[3-9][0-9][0-9])(\.|$) ]]; then
+            new_ip=$n; break
+        elif [[ $n == *:* && $n =~ ^[0-9a-fA-F:]+$ ]]; then
+            new_ip=${n,,}; break
+        fi
+        echo "输入无效，请重新输入"
+    done
+    if [[ $new_ip == *:* ]]; then type=AAAA; else type=A; fi
+    echo "已选择: $new_ip"
+}
+
 change_record() {
     local domain new_ip type zone_id records=() rows=() resolved=() matched="" r row n
     local record_id old_ip proxied body m
     need_tools || return 1
-    local sd
-    if sd=$(saved_domain) && confirm "当前记录的域名是 ${G}${sd}${N}，是否修改这个域名的解析？"; then
-        domain=$sd
+    local sd other=0 ch after=after_dns
+    if sd=$(saved_domain); then
+        echo "1. 修改记录的域名 ${G}${sd}${N}"
+        echo "2. 修改其他域名（这台服务器的其他域名，或脚本读不到真实 IP 的情况）"
+        echo "0. 返回"
+        read -rp "请选择 [1]: " ch || return 0
+        case ${ch:-1} in
+            1) domain=$sd ;;
+            2) other=1; input_domain "请输入要修改的域名" || return 1 ;;
+            0) return 0 ;;
+            *) echo "输入无效"; return 0 ;;
+        esac
     else
+        other=1
         input_domain "请输入要修改的域名" || return 1
     fi
+    (( other )) && after=after_other
 
     mapfile -t resolved < <(resolve "$domain" A 1; resolve "$domain" AAAA 28)
     if (( ${#resolved[@]} == 0 )); then
@@ -293,7 +359,9 @@ change_record() {
         done
     fi
     echo
-    if [[ -n $matched ]]; then
+    if (( other )); then
+        :   # 修改其他域名: 直接进入改解析
+    elif [[ -n $matched ]]; then
         if ! confirm "域名解析为本机 IP ${G}${matched% }${N}，现在是否变更 IP？"; then
             # 不变更解析: 仍可把出口 IP 设为当前解析的本机 IP，并继续证书、节点
             m=${matched%% *}
@@ -306,7 +374,7 @@ change_record() {
         confirm "是否仍要变更 IP？" || return 0
     fi
 
-    choose_ip "${resolved[@]}" || return 0
+    if (( other )); then choose_ip_any "${resolved[@]}" || return 0; else choose_ip "${resolved[@]}" || return 0; fi
     login || return 1
     find_zone || return 1
     get_records || return 1
@@ -320,7 +388,7 @@ change_record() {
         fi
         echo "没有 $type 记录可修改（原有其他类型的记录会保留）"
         confirm "是否改为新增 $type 记录？" || return 0
-        create_record && after_dns "$domain" "$new_ip"
+        create_record && $after "$domain" "$new_ip"
         return
     fi
 
@@ -335,12 +403,12 @@ change_record() {
         [[ $n =~ ^[1-9][0-9]*$ ]] && (( n <= ${#rows[@]} )) || { err "序号无效"; return 1; }
     fi
     read -r record_id _ old_ip proxied <<<"${rows[$((n-1))]}"
-    [[ ${old_ip,,} == "${new_ip,,}" ]] && { echo "新旧 IP 相同，无需修改"; after_dns "$domain" "$new_ip"; return 0; }
+    [[ ${old_ip,,} == "${new_ip,,}" ]] && { echo "新旧 IP 相同，无需修改"; $after "$domain" "$new_ip"; return 0; }
     confirm "确认修改 $domain: $old_ip -> $new_ip ？" || { echo "已取消"; return 0; }
     body=$(jq -n --arg c "$new_ip" '{content:$c}')
     api PATCH "/zones/$zone_id/dns_records/$record_id" "$body" || return 1
     echo "修改成功: $domain -> ${G}${new_ip}${N} （代理状态不变: $proxied）"
-    after_dns "$domain" "$new_ip"
+    $after "$domain" "$new_ip"
 }
 
 # ---------- 4. 测试服务器 IP 连通性 ----------
