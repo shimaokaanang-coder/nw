@@ -798,7 +798,7 @@ issue_cert() {
     [[ $EUID -eq 0 ]] || { err "申请证书需要 root 权限"; return 1; }
     command -v openssl >/dev/null || { err "请先安装 openssl"; return 1; }
     p=$(cert_base "$d")
-    CERT_RESULT=""
+    CERT_RESULT="" CERT_WHY=""
     if cert_covers "$d" "$p"; then
         echo "  [通过] 现有泛域名证书（*.$p）已覆盖 $d 且有效期充足，不需要重新申请"
         CERT_RESULT="已有泛域名证书（*.$p）覆盖，无需申请"
@@ -825,15 +825,15 @@ issue_cert() {
     elif (( rc != 0 )); then
         err "证书申请失败，保存目录里的原文件没有改动。可能原因:"
         if grep -qiE 'no longer recommended|really ?want to use' "$alog"; then
-            echo "  · acme.sh 不接受该密钥长度（新版要求 ec-384），请更新到最新版脚本"
+            echo "  · acme.sh 不接受该密钥长度（新版要求 ec-384），请更新到最新版脚本"; CERT_WHY="acme.sh 不接受密钥长度"
         elif grep -qiE 'rateLimited|too many (certificates|failed)|rate limit' "$alog"; then
-            echo "  · Let's Encrypt 频率限制：同一域名反复申请次数过多，请等待（通常 1 小时~7 天）后再试"
+            echo "  · Let's Encrypt 频率限制：同一域名反复申请次数过多，请等待（通常 1 小时~7 天）后再试"; CERT_WHY="Let's Encrypt 频率限制"
         elif grep -qiE 'invalid (domain|api key|email)|authentication|9103|6003|6102|Unable to authenticate|Could not get.*zone|invalid_domain' "$alog"; then
-            echo "  · Cloudflare 认证或域名不在该账号下：请确认邮箱、Global API Key 正确，且该域名的主域名在这个账号里"
+            echo "  · Cloudflare 认证或域名不在该账号下：请确认邮箱、Global API Key 正确，且该域名的主域名在这个账号里"; CERT_WHY="Cloudflare 认证失败"
         elif grep -qiE 'timed? ?out|Could not resolve|Failed to connect|Connection (refused|reset)|SSL connect' "$alog"; then
-            echo "  · 网络问题：本机连不上 Let's Encrypt 或 Cloudflare API（检查 DNS、出口 IP 是否可访问外网，刚修改出口 IP 后可用菜单 6 换回）"
+            echo "  · 网络问题：本机连不上 Let's Encrypt 或 Cloudflare API（检查 DNS、出口 IP 是否可访问外网，刚修改出口 IP 后可用菜单 6 换回）"; CERT_WHY="网络问题"
         elif grep -qiE 'NXDOMAIN|DNS problem|TXT|dnssleep|Verify finished' "$alog"; then
-            echo "  · DNS 验证没通过：TXT 记录没生效，稍等几分钟后重试"
+            echo "  · DNS 验证没通过：TXT 记录没生效，稍等几分钟后重试"; CERT_WHY="DNS 验证没通过"
         else
             echo "  · 其它原因，请看上面 acme.sh 的输出"
         fi
@@ -1280,7 +1280,7 @@ pick_best() {
 auto_change() {
     local domain zone_id="" records=() records_json rows=() row i n ip total=${#PROBES[@]}
     local record_id="" old_ip="" proxied=false body def4 bestn=-1 pick=-1 new_ip chk
-    local OKC=() oi
+    local OKC=() oi tip
     need_tools || return 1
     load_ips
     (( ${#IPS[@]} )) || { err "未检测到 IP 地址"; return 1; }
@@ -1336,61 +1336,42 @@ auto_change() {
     fi
     kv_get "$DOMAIN_CONF" TG_LAST_NOUSABLE >/dev/null && kv_del "$DOMAIN_CONF" TG_LAST_NOUSABLE
 
-    # 5. 当前解析的 IP 对所有节点都不通: 等一会儿复测，仍然全部不通就判定被封，换域名
+    # 5. 检测: 当前解析的 IP 对所有节点都不通 → 等一会儿复测，仍然全部不通就判定被封，执行换域名（同菜单 9）
     oi=-1
     for i in "${!IPS[@]}"; do [[ -n $old_ip && ${IPS[$i]} == "$old_ip" ]] && oi=$i; done
-    if (( oi >= 0 )) && [[ $old_ip != *:* ]] && (( OKC[oi] == 0 )); then
-        echo "${R}当前解析的 IP $old_ip 对 ${total} 个节点全部不通${N}，${AUTO_RETEST_SECS} 秒后复测..."
-        sleep "$AUTO_RETEST_SECS"
-        probe_counts || return 1
-        if (( OKC[oi] == 0 )); then
-            pick_best || {
-                echo "${R}[提示] 复测后没有可用的连通 IP，没有改动。${N}"
-                tg_alert_once NOUSABLE 6 "🚨 $(tg_name) 所有 IP 都不通
+    tip=$old_ip
+    if (( oi < 0 )) && [[ -n $def4 ]]; then
+        # 解析的 IP 不是本机网卡上的 IP（比如 AWS 的公网 NAT）: 用默认出口的本机 IP 代为检测
+        for i in "${!IPS[@]}"; do [[ ${IPS[$i]} == "$def4" ]] && oi=$i; done
+        (( oi >= 0 )) && { tip=$def4; echo "解析的 IP ${old_ip:-（无）} 不是本机网卡上的 IP，用默认出口 $def4 代为检测"; }
+    fi
+    if (( oi < 0 )) || [[ ${IPS[$oi]} == *:* ]]; then
+        echo "没有办法检测当前解析的 IP，没有做任何改动。"
+        return 0
+    fi
+    if (( OKC[oi] > 0 )); then
+        echo "${G}当前 IP 正常${N}（${OKC[oi]}/${total} 个节点能通），无需换域名。"
+        return 0
+    fi
+    echo "${R}当前检测的 IP $tip 对 ${total} 个节点全部不通${N}，${AUTO_RETEST_SECS} 秒后复测..."
+    sleep "$AUTO_RETEST_SECS"
+    probe_counts || return 1
+    if (( OKC[oi] > 0 )); then
+        echo "复测恢复（${OKC[oi]}/${total} 通），不判定被封，没有改动。"
+        return 0
+    fi
+    pick_best || {
+        echo "${R}[提示] 复测后没有可用的连通 IP，没有改动。${N}"
+        tg_alert_once NOUSABLE 6 "🚨 $(tg_name) 所有 IP 都不通
 所有 IPv4 到 ${total} 个三网节点都连不上，无法自动换域名，需要你处理。
 当前域名：$domain
 时间：$(tg_now)"
-                return 2
-            }
-            echo "复测仍然全部不通，判定 IP 被封，开始换域名"
-            if rotate_ready; then
-                ROT_REASON="当前解析 IP $old_ip 对 ${total} 个节点全部不通（已复测）" ROT_OLD_IP=$old_ip
-                rotate_core "${IPS[$pick]}"; return $?
-            fi
-            echo "${R}[提示] 缺少换域名所需的记录，这次只更换解析 IP（到菜单 4 记录后才会换域名）${N}"
-        else
-            echo "复测恢复（${OKC[$oi]}/${total} 通），不判定被封"
-            pick_best || return 2
-        fi
-    fi
-    new_ip=${IPS[$pick]}
-    echo "选中: ${G}${new_ip}${N}  (${bestn}/${total} 通)"
-
-    # 6. 修改解析
-    if [[ ${old_ip,,} == "${new_ip,,}" ]]; then
-        echo "当前解析的 IP 已是连通最好的，解析无需修改"
-    elif [[ -n $record_id ]]; then
-        body=$(jq -n --arg c "$new_ip" '{content:$c}')
-        api PATCH "/zones/$zone_id/dns_records/$record_id" "$body" || return 1
-        echo "解析已修改: $domain  $old_ip -> ${G}${new_ip}${N} （代理状态不变: $proxied）"
-    else
-        body=$(jq -n --arg n "$domain" --arg c "$new_ip" '{type:"A", name:$n, content:$c, ttl:1, proxied:false}')
-        api POST "/zones/$zone_id/dns_records" "$body" || return 1
-        echo "解析已新建: $domain -> ${G}${new_ip}${N}"
-    fi
-    # 自查: 重新读取，确认解析确实是新 IP
-    get_records || return 1
-    chk=$(printf '%s\n' "${records[@]}" | awk '$2=="A"{print $3; exit}')
-    if [[ ${chk,,} == "${new_ip,,}" ]]; then
-        echo "  [通过] Cloudflare 上 $domain 的 A 记录是 ${G}${new_ip}${N}"
-    else
-        err "自查失败：Cloudflare 上 A 记录是 ${chk:-空}，不是 $new_ip"; return 1
-    fi
-
-    # 7. 出口 IP（不再确认）
-    set_outbound_ip "$new_ip" noask || return 1
-    echo
-    echo "${G}自动更换完成${N}: $domain -> ${G}${new_ip}${N}"
+        return 2
+    }
+    echo "复测仍然全部不通，判定 IP 被封，开始换域名"
+    rotate_ready || { echo "${R}[提示] 缺少换域名所需的记录，请先到菜单 4 记录 Xboard 登录、nowhere token 和两个节点 ID。没有改动。${N}"; return 1; }
+    ROT_REASON="当前 IP $tip 对 ${total} 个节点全部不通（已复测）" ROT_OLD_IP=${old_ip:-$tip}
+    rotate_core "${IPS[$pick]}"
 }
 
 # ---------- 10. Telegram 推送（换域名结果、无可用 IP 提醒）----------
@@ -1444,7 +1425,24 @@ tg_alert_once() {
 tg_now() { date '+%Y-%m-%d %H:%M %Z'; }
 
 # 换域名结果推送。参数: ok | fail
-ROT_REASON="" ROT_OLD_IP="" ROT_NEW_IP="" ROT_ERR="" CERT_RESULT="" ST_VLESS="未执行" ST_NOWHERE="未执行"
+# 证书步骤的"软"版本（换域名用）: 申请失败不中断。现有泛域名证书有效就沿用，没有也继续（vless 不需要证书）。永远返回 0
+issue_cert_soft() {
+    local d=$1 p end
+    issue_cert "$d" && return 0
+    p=$(cert_base "$d")
+    end=$(openssl x509 -in "$CERT_DIR/cert.crt" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
+    if [[ -s $CERT_DIR/cert.crt ]] && openssl x509 -in "$CERT_DIR/cert.crt" -noout -checkend 0 >/dev/null 2>&1 \
+       && openssl x509 -in "$CERT_DIR/cert.crt" -noout -ext subjectAltName 2>/dev/null | grep -qF "DNS:*.$p"; then
+        CERT_RESULT="申请失败（${CERT_WHY:-原因见日志}），沿用现有泛域名证书（*.$p，到期 $end）"
+        echo "${R}[提示] 证书申请失败，沿用现有泛域名证书，继续后面的步骤${N}"
+    else
+        CERT_RESULT="申请失败（${CERT_WHY:-原因见日志}），也没有可用的现有泛域名证书（nowhere 的 TLS 可能不可用，vless 不受影响）"
+        echo "${R}[提示] 证书申请失败，也没有可用的现有证书，仍继续后面的步骤（vless 不需要证书）${N}"
+    fi
+    return 0
+}
+
+ROT_REASON="" ROT_OLD_IP="" ROT_NEW_IP="" ROT_ERR="" CERT_RESULT="" CERT_WHY="" ST_VLESS="未执行" ST_NOWHERE="未执行"
 tg_notify_rotate() {
     local kind=$1 name nd od msg
     tg_load || return 0
@@ -1877,13 +1875,14 @@ rotate_resume_pending() {
     rotate_ready || return 1
     echo
     echo "${R}[继续] 上次换域名的节点同步没有做完，现在对当前域名 $nd 继续...${N}"
-    issue_cert "$nd" && rotate_vless_host "$nd" && rotate_nowhere_host "$nd" \
+    issue_cert_soft "$nd" && rotate_vless_host "$nd" && rotate_nowhere_host "$nd" \
         && rotate_vless_finish && rotate_nowhere_finish \
         || { err "节点同步这次仍没完成，下次运行会再试"; return 1; }
     kv_del "$DOMAIN_CONF" SYNC_PENDING
     echo "  [通过] 节点同步完成"
     tg_send "✅ $(tg_name) 上次没做完的节点同步已完成
 当前域名：$nd
+证书：${CERT_RESULT:-未执行}
 vless：已改域名并重装，已启用
 nowhere：已改域名并重装（启动需几分钟）
 时间：$(tg_now)"
@@ -1948,7 +1947,7 @@ rotate_core() {
     set_outbound_ip "$new_ip" noask || echo "${R}[提示] 出口 IP 没有设置成功，继续后面的步骤${N}"
 
     ROT_STEP="3/7 泛域名证书"
-    issue_cert "$nd" || { rotate_stop "证书步骤失败"; return 1; }
+    issue_cert_soft "$nd"
 
     ROT_STEP="4/7 修改 vless 和 nowhere 节点的域名"
     rotate_vless_host "$nd" || { ST_VLESS="改域名失败"; rotate_stop "vless 节点处理失败"; return 1; }
@@ -2037,7 +2036,7 @@ while true; do
     echo "5. 删除域名并新增域名"
     echo "6. 修改出口IP"
     echo "7. Xboard 一键添加服务器和节点（复制节点 $XB_TEMPLATE_ID）"
-    echo "8. 自动更换IP（改解析 + 改出口IP，无需确认；也可用 bash cf-ip.sh -auto）"
+    echo "8. 检测是否被屏蔽，被屏蔽则自动换域名（无需确认；也可用 bash cf-ip.sh -auto）"
     echo "9. 换域名（新随机子域名 + 泛域名证书 + 改 vless / nowhere 节点并重装 + 删旧域名；也可用 bash cf-ip.sh -rotate）"
     echo "10. Telegram 推送设置（换域名结果、所有 IP 都不通时推送到你的机器人）"
     echo "0. 退出"
