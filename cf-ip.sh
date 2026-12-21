@@ -1370,7 +1370,7 @@ auto_change() {
     }
     echo "复测仍然全部不通，判定 IP 被封，开始换域名"
     rotate_ready || { echo "${R}[提示] 缺少换域名所需的记录，请先到菜单 4 记录 Xboard 登录、nowhere token 和两个节点 ID。没有改动。${N}"; return 1; }
-    ROT_REASON="当前 IP $tip 对 ${total} 个节点全部不通（已复测）" ROT_OLD_IP=${old_ip:-$tip}
+    ROT_REASON="当前 IP $tip 对 ${total} 个节点全部不通（已复测）" ROT_OLD_IP=${old_ip:-$tip} ROT_BLOCKED=1
     rotate_core "${IPS[$pick]}"
 }
 
@@ -1456,7 +1456,7 @@ issue_cert_soft() {
     return 0
 }
 
-ROT_REASON="" ROT_OLD_IP="" ROT_NEW_IP="" ROT_ERR="" CERT_RESULT="" CERT_WHY="" ST_VLESS="未执行" ST_NOWHERE="未执行"
+ROT_REASON="" ROT_OLD_IP="" ROT_NEW_IP="" ROT_ERR="" CERT_RESULT="" CERT_WHY="" ST_VLESS="未执行" ST_NOWHERE="未执行" ROT_BLOCKED=0
 tg_notify_rotate() {
     local kind=$1 name nd od msg
     tg_load || return 0
@@ -1486,6 +1486,59 @@ tg_notify_rotate() {
     msg+=$'\n'"时间：$(tg_now)"
     tg_send "$msg"
     return 0
+}
+
+# ---------- 群通知: 因 IP 被封而换域名成功后，往群里发一句话（不含 IP、域名等任何细节）----------
+tg_group_name() { kv_get "$DOMAIN_CONF" TG_GROUP_NAME || tg_name; }
+
+# 发一条群通知。参数: 文本。没设置群通知时什么都不做；失败只提示，不影响主流程
+tg_group_send() {
+    local text=$1 g i
+    g=$(kv_get "$CRED_FILE" TG_GROUP) || return 0
+    [[ -n $TG_TOKEN_V ]] || tg_load || return 0
+    for i in 1 2 3; do
+        if tg_call sendMessage --data-urlencode "chat_id=$g" --data-urlencode "text=$text" -d disable_web_page_preview=true; then
+            echo "  [通过] 已推送到群"; return 0
+        fi
+        (( i < 3 )) && sleep "$TG_RETRY_WAIT"
+    done
+    echo "${R}[提示] 群通知推送失败: $(jq -r '.description // empty' <<<"$TG_RES" 2>/dev/null | head -c 120)（不影响换域名）${N}"
+    return 1
+}
+
+# 有"待通知群"的标记时才发（只有检测到 IP 被封引起的换域名才会登记），发完（不管成功与否）清除标记，避免以后重复发
+tg_group_notice() {
+    kv_get "$DOMAIN_CONF" GROUP_NOTICE >/dev/null || return 0
+    kv_del "$DOMAIN_CONF" GROUP_NOTICE
+    tg_group_send "🔄 监测到节点ip被墙，$(tg_group_name) 线路已自动切换，请更新订阅后使用。"
+    return 0
+}
+
+# 菜单 10 -> 4: 设置群通知
+tg_group_setup() {
+    local g title name
+    tg_load || { echo "请先用 1 设置机器人（群通知使用同一个机器人）"; return 1; }
+    echo "请先把机器人拉进群（只要能发言就行，不需要管理员权限）。群 ID 是 -100 开头的负数"
+    read -rp "请输入群 ID（直接回车取消）: " g
+    g=$(echo "$g" | tr -d '[:space:]')
+    [[ -n $g ]] || { echo "已取消"; return 0; }
+    [[ $g =~ ^-[0-9]+$ ]] || { err "群 ID 格式不对（应是 -100 开头的负数）"; return 1; }
+    if ! tg_call getChat -d "chat_id=$g"; then
+        err "读不到这个群: $(jq -r '.description // empty' <<<"$TG_RES" 2>/dev/null | head -c 100)（请确认机器人已经在群里）"; return 1
+    fi
+    title=$(jq -r '.result.title // "?"' <<<"$TG_RES")
+    echo "群名称: $title"
+    read -rp "群里显示的线路名（直接回车 = $(tg_name)）: " name
+    name=$(echo "$name" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    confirm "向群「$title」发一条测试消息并保存？" || { echo "已取消"; return 0; }
+    if tg_call sendMessage --data-urlencode "chat_id=$g" --data-urlencode "text=🔔 群通知测试（请忽略）" -d disable_web_page_preview=true; then
+        kv_set "$CRED_FILE" TG_GROUP "$g" 600 || { err "保存失败"; return 1; }
+        if [[ -n $name ]]; then kv_set "$DOMAIN_CONF" TG_GROUP_NAME "$name" 644; else kv_del "$DOMAIN_CONF" TG_GROUP_NAME; fi
+        echo "已保存。以后检测到 IP 被封并换域名成功时，会往这个群发一句话"
+    else
+        err "测试消息没发出去: $(jq -r '.description // empty' <<<"$TG_RES" 2>/dev/null | head -c 100)（群里是否允许机器人发言？），没有保存"
+        return 1
+    fi
 }
 
 # 菜单 10: Telegram 推送设置
@@ -1552,17 +1605,28 @@ tg_menu() {
         else
             echo "Telegram 推送: 未设置"
         fi
+        if kv_get "$CRED_FILE" TG_GROUP >/dev/null; then
+            echo "群通知: ${G}已设置${N}（群 ID $(kv_get "$CRED_FILE" TG_GROUP)，线路名 $(tg_group_name)）"
+        else
+            echo "群通知: 未设置"
+        fi
         echo "  1. 设置或修改"
         echo "  2. 发送测试消息"
         echo "  3. 删除设置"
+        echo "  4. 设置群通知（IP 被封换域名成功后，往群里发一句话）"
+        echo "  5. 发送群通知测试"
+        echo "  6. 删除群通知"
         echo "  0. 返回"
-        read -rp "请选择 [0-3]: " c || return 0
+        read -rp "请选择 [0-6]: " c || return 0
         case $c in
             1) tg_setup ;;
             2) if tg_load; then tg_send "🔔 测试消息
 服务器：$(tg_name)
 时间：$(tg_now)"; else echo "还没有设置"; fi ;;
-            3) if confirm "确认删除 Telegram 推送设置？"; then kv_del "$CRED_FILE" TG_TOKEN; kv_del "$CRED_FILE" TG_CHAT; kv_del "$DOMAIN_CONF" TG_NAME; echo "已删除"; fi ;;
+            3) if confirm "确认删除 Telegram 推送设置？"; then kv_del "$CRED_FILE" TG_TOKEN; kv_del "$CRED_FILE" TG_CHAT; kv_del "$DOMAIN_CONF" TG_NAME; kv_del "$CRED_FILE" TG_GROUP; kv_del "$DOMAIN_CONF" TG_GROUP_NAME; kv_del "$DOMAIN_CONF" GROUP_NOTICE; echo "已删除"; fi ;;
+            4) tg_group_setup ;;
+            5) if kv_get "$CRED_FILE" TG_GROUP >/dev/null; then tg_group_send "🔔 群通知测试（请忽略）"; else echo "还没有设置群通知"; fi ;;
+            6) if confirm "确认删除群通知设置？"; then kv_del "$CRED_FILE" TG_GROUP; kv_del "$DOMAIN_CONF" TG_GROUP_NAME; kv_del "$DOMAIN_CONF" GROUP_NOTICE; echo "已删除"; fi ;;
             0|"") return 0 ;;
             *) echo "输入无效" ;;
         esac
@@ -1913,6 +1977,7 @@ nowhere：$nst
 vless：$vst
 nowhere：$nst
 时间：$(tg_now)"
+    tg_group_notice
 }
 
 # 换域名主流程。参数: 要使用的新 IP（IPv4）
@@ -1965,6 +2030,7 @@ rotate_core() {
     save_domain "$nd" || { rotate_stop "记录新域名失败"; return 1; }
     kv_set "$DOMAIN_CONF" OLD_DOMAIN "$ROT_OLD" 644
     kv_set "$DOMAIN_CONF" SYNC_PENDING 1 644
+    (( ROT_BLOCKED )) && kv_set "$DOMAIN_CONF" GROUP_NOTICE 1 644
     kv_del "$DOMAIN_CONF" PENDING_DOMAIN
     ROT_RECORDED=1 ROT_DEL_PENDING=1
     trap 'rotate_on_exit' EXIT
@@ -2005,6 +2071,7 @@ rotate_core() {
     echo "提示: 用户需要刷新订阅才能拿到新域名；nowhere 节点启动需要几分钟。"
     trap - EXIT INT TERM HUP
     tg_notify_rotate ok
+    tg_group_notice
 }
 
 # 手动换域名（菜单 9 / -rotate）: 测速选最优 IP，然后走换域名流程。参数: yes = 不再确认
@@ -2044,7 +2111,7 @@ rotate_manual() {
     if [[ $yes != yes ]]; then
         confirm "确认换域名？（新增随机子域名 → 泛域名证书 → 改 vless 和 nowhere 节点并重装 → 最后删除旧域名 $domain）" || { echo "已取消"; return 0; }
     fi
-    ROT_REASON="手动换域名" ROT_OLD_IP=$old_ip
+    ROT_REASON="手动换域名" ROT_OLD_IP=$old_ip ROT_BLOCKED=0
     rotate_core "$new_ip"
 }
 
