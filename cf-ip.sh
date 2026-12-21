@@ -794,12 +794,13 @@ cert_covers() {
 
 # 为域名所在的主域名申请泛域名证书（*.主域名 + 主域名）。已有覆盖它的有效证书就直接跳过
 issue_cert() {
-    local d=$1 rc bad=0 dre end alog p
+    local d=$1 mode=${2:-wild} rc bad=0 dre end alog p key names=()
     [[ $EUID -eq 0 ]] || { err "申请证书需要 root 权限"; return 1; }
     command -v openssl >/dev/null || { err "请先安装 openssl"; return 1; }
     p=$(cert_base "$d")
     CERT_RESULT="" CERT_WHY=""
-    if cert_covers "$d" "$p"; then
+    if [[ $mode == single ]]; then key=$d names=(-d "$d"); else key=$p names=(-d "$p" -d "*.$p"); fi
+    if [[ $mode != single ]] && cert_covers "$d" "$p"; then
         echo "  [通过] 现有泛域名证书（*.$p）已覆盖 $d 且有效期充足，不需要重新申请"
         CERT_RESULT="已有泛域名证书（*.$p）覆盖，无需申请"
         return 0
@@ -815,9 +816,10 @@ issue_cert() {
         fi
     fi
 
-    echo "正在向 Let's Encrypt 申请泛域名证书 *.$p（DNS 验证，约需 1~2 分钟）..."
+    if [[ $mode == single ]]; then echo "正在向 Let's Encrypt 申请 $d 的单域名证书（DNS 验证，约需 1~2 分钟）..."
+    else echo "正在向 Let's Encrypt 申请泛域名证书 *.$p（DNS 验证，约需 1~2 分钟）..."; fi
     alog=$(mktemp) || { err "无法创建临时文件"; return 1; }
-    CF_Email="$EMAIL" CF_Key="$KEY" "$ACME_SH" --issue --dns dns_cf -d "$p" -d "*.$p" -k ec-384 --server letsencrypt 2>&1 | tee "$alog"
+    CF_Email="$EMAIL" CF_Key="$KEY" "$ACME_SH" --issue --dns dns_cf "${names[@]}" -k ec-384 --server letsencrypt 2>&1 | tee "$alog"
     rc=${PIPESTATUS[0]}
     if (( rc == 2 )); then
         echo "该域名已有未到期的证书，直接使用现有证书"
@@ -843,7 +845,7 @@ issue_cert() {
     rm -f "$alog"
 
     mkdir -p "$CERT_DIR" || { err "无法创建 $CERT_DIR"; return 1; }
-    "$ACME_SH" --install-cert -d "$p" --ecc \
+    "$ACME_SH" --install-cert -d "$key" --ecc \
         --key-file "$CERT_DIR/private.key" --fullchain-file "$CERT_DIR/cert.crt" \
         || { err "证书安装到 $CERT_DIR 失败"; return 1; }
     chmod 600 "$CERT_DIR/private.key"
@@ -856,7 +858,13 @@ issue_cert() {
         echo "  ${R}[失败] 证书文件不存在或为空${N}"; err "证书自查失败"; return 1
     fi
     dre=${p//./\\.}
-    if openssl x509 -in "$CERT_DIR/cert.crt" -noout -text 2>/dev/null | grep -qiE "DNS:\*\.${dre}(,|$|[[:space:]])" &&
+    if [[ $mode == single ]]; then
+        if openssl x509 -in "$CERT_DIR/cert.crt" -noout -text 2>/dev/null | grep -qiE "DNS:${d//./\\.}(,|$|[[:space:]])"; then
+            echo "  [通过] 证书包含 $d"
+        else
+            echo "  ${R}[失败] 证书里没有 $d${N}"; bad=1
+        fi
+    elif openssl x509 -in "$CERT_DIR/cert.crt" -noout -text 2>/dev/null | grep -qiE "DNS:\*\.${dre}(,|$|[[:space:]])" &&
        openssl x509 -in "$CERT_DIR/cert.crt" -noout -text 2>/dev/null | grep -qiE "DNS:${dre}(,|$|[[:space:]])"; then
         echo "  [通过] 证书包含 *.$p 和 $p（$d 在覆盖范围内）"
     else
@@ -883,7 +891,8 @@ issue_cert() {
         echo "  ${R}[失败] 没有找到自动续签的定时任务${N}"; bad=1
     fi
     (( bad )) && { err "证书自查未全部通过，请检查上面的失败项"; return 1; }
-    [[ -n $CERT_RESULT && $CERT_RESULT == 沿用* ]] || CERT_RESULT="已申请泛域名证书（*.$p）"
+    if [[ $mode == single ]]; then CERT_RESULT="已申请 $d 的单域名证书"
+    else [[ -n $CERT_RESULT && $CERT_RESULT == 沿用* ]] || CERT_RESULT="已申请泛域名证书（*.$p）"; fi
     echo "${G}SSL 证书申请完成${N}"
 }
 
@@ -1328,10 +1337,7 @@ auto_change() {
     # 4. 选最优: 连通数最多；并列时优先当前解析的 IP，其次当前默认出口，再其次靠前的
     if ! pick_best; then
         echo "${R}[提示] 没有可用的连通 IP：所有 IPv4 到三网节点都不通（至少要通 ${AUTO_MIN_OK} 个）。解析和出口 IP 都没有改动。${N}"
-        tg_alert_once NOUSABLE 6 "🚨 $(tg_name) 所有 IP 都不通
-所有 IPv4 到 ${total} 个三网节点都连不上，无法自动换域名，需要你处理。
-当前域名：$domain
-时间：$(tg_now)"
+        tg_alert_once NOUSABLE 6 "🚨 $(tg_name) 线路所有 IP 都不通，无法自动换域名，请处理。"
         return 2
     fi
     kv_get "$DOMAIN_CONF" TG_LAST_NOUSABLE >/dev/null && kv_del "$DOMAIN_CONF" TG_LAST_NOUSABLE
@@ -1362,15 +1368,12 @@ auto_change() {
     fi
     pick_best || {
         echo "${R}[提示] 复测后没有可用的连通 IP，没有改动。${N}"
-        tg_alert_once NOUSABLE 6 "🚨 $(tg_name) 所有 IP 都不通
-所有 IPv4 到 ${total} 个三网节点都连不上，无法自动换域名，需要你处理。
-当前域名：$domain
-时间：$(tg_now)"
+        tg_alert_once NOUSABLE 6 "🚨 $(tg_name) 线路所有 IP 都不通，无法自动换域名，请处理。"
         return 2
     }
     echo "复测仍然全部不通，判定 IP 被封，开始换域名"
     rotate_ready || { echo "${R}[提示] 缺少换域名所需的记录，请先到菜单 4 记录 Xboard 登录、nowhere token 和两个节点 ID。没有改动。${N}"; return 1; }
-    ROT_REASON="当前 IP $tip 对 ${total} 个节点全部不通（已复测）" ROT_OLD_IP=${old_ip:-$tip} ROT_BLOCKED=1
+    ROT_REASON="当前 IP $tip 对 ${total} 个节点全部不通（已复测）" ROT_OLD_IP=${old_ip:-$tip}
     rotate_core "${IPS[$pick]}"
 }
 
@@ -1425,38 +1428,31 @@ tg_alert_once() {
 tg_now() { date '+%Y-%m-%d %H:%M %Z'; }
 
 # 换域名结果推送。参数: ok | fail
-# 证书步骤的"软"版本（换域名用）: 申请失败不中断。现有泛域名证书有效就沿用，没有也继续（vless 不需要证书）。永远返回 0
+# 证书步骤的"软"版本（换域名用）: 目录里已有覆盖新域名的有效证书（泛域名或这个域名的单域名证书）就直接使用；
+# 否则直接申请新域名自己的单域名证书（名字组合每次都是新的，不会撞 Let's Encrypt 的"同一组名字每周 5 张"限制）。失败也不中断，永远返回 0
 issue_cert_soft() {
-    local d=$1 p end dre left
-    p=$(cert_base "$d"); dre=${p//./\\.}
+    local d=$1 p end dre ddre
+    p=$(cert_base "$d"); dre=${p//./\\.}; ddre=${d//./\\.}
     CERT_RESULT="" CERT_WHY=""
-    # 目录里已有覆盖 *.主域名、密钥匹配、没过期的证书: 直接使用，不再向 Let's Encrypt 申请（避免撞频率限制）
     if [[ -s $CERT_DIR/cert.crt && -s $CERT_DIR/private.key ]] \
-       && openssl x509 -in "$CERT_DIR/cert.crt" -noout -text 2>/dev/null | grep -qiE "DNS:\*\.${dre}(,|$|[[:space:]])" \
+       && openssl x509 -in "$CERT_DIR/cert.crt" -noout -text 2>/dev/null | grep -qiE "DNS:(\*\.${dre}|${ddre})(,|$|[[:space:]])" \
        && openssl x509 -in "$CERT_DIR/cert.crt" -noout -checkend 0 >/dev/null 2>&1 \
        && [[ $(openssl x509 -in "$CERT_DIR/cert.crt" -noout -pubkey 2>/dev/null | sha256sum) == \
              $(openssl pkey -in "$CERT_DIR/private.key" -pubout 2>/dev/null | sha256sum) ]]; then
         end=$(openssl x509 -in "$CERT_DIR/cert.crt" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
-        CERT_RESULT="沿用目录里现有的泛域名证书（*.$p，到期 $end），没有重新申请"
-        echo "  [通过] $CERT_DIR 里已有有效的泛域名证书（*.$p，到期 $end），直接使用，不重新申请"
+        CERT_RESULT="沿用目录里现有的证书（覆盖 $d，到期 $end），没有重新申请"
+        echo "  [通过] $CERT_DIR 里已有覆盖 $d 的有效证书（到期 $end），直接使用，不重新申请"
         openssl x509 -in "$CERT_DIR/cert.crt" -noout -checkend 604800 >/dev/null 2>&1 \
             || echo "  ${R}[提示] 这张证书 7 天内到期，请确认 acme.sh 的自动续签正常${N}"
         return 0
     fi
-    issue_cert "$d" && return 0
-    end=$(openssl x509 -in "$CERT_DIR/cert.crt" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
-    if [[ -s $CERT_DIR/cert.crt ]] && openssl x509 -in "$CERT_DIR/cert.crt" -noout -checkend 0 >/dev/null 2>&1 \
-       && openssl x509 -in "$CERT_DIR/cert.crt" -noout -ext subjectAltName 2>/dev/null | grep -qF "DNS:*.$p"; then
-        CERT_RESULT="申请失败（${CERT_WHY:-原因见日志}），沿用现有泛域名证书（*.$p，到期 $end）"
-        echo "${R}[提示] 证书申请失败，沿用现有泛域名证书，继续后面的步骤${N}"
-    else
-        CERT_RESULT="申请失败（${CERT_WHY:-原因见日志}），也没有可用的现有泛域名证书（nowhere 的 TLS 可能不可用，vless 不受影响）"
-        echo "${R}[提示] 证书申请失败，也没有可用的现有证书，仍继续后面的步骤（vless 不需要证书）${N}"
-    fi
+    issue_cert "$d" single && return 0
+    CERT_RESULT="申请失败（${CERT_WHY:-原因见日志}），也没有可用的现有证书（nowhere 的 TLS 可能不可用，vless 不受影响）"
+    echo "${R}[提示] 证书申请失败，也没有可用的现有证书，仍继续后面的步骤（vless 不需要证书）${N}"
     return 0
 }
 
-ROT_REASON="" ROT_OLD_IP="" ROT_NEW_IP="" ROT_ERR="" CERT_RESULT="" CERT_WHY="" ST_VLESS="未执行" ST_NOWHERE="未执行" ROT_BLOCKED=0
+ROT_REASON="" ROT_OLD_IP="" ROT_NEW_IP="" ROT_ERR="" CERT_RESULT="" CERT_WHY="" ST_VLESS="未执行" ST_NOWHERE="未执行"
 tg_notify_rotate() {
     local kind=$1 name nd od msg
     tg_load || return 0
@@ -1467,78 +1463,12 @@ tg_notify_rotate() {
     else
         nd="（还没有建立成功）"; od="保持不动"
     fi
-    if [[ $kind == ok ]]; then msg="🔄 $name 已换域名"; else msg="⚠️ $name 换域名没有完全成功"; fi
-    msg+=$'\n'"原因：${ROT_REASON:-换域名}"
-    [[ -n $ROT_OLD_IP ]] && msg+=$'\n'"原解析 IP：$ROT_OLD_IP"
-    msg+=$'\n'"旧域名：$ROT_OLD（$od）"
-    msg+=$'\n'"新域名：$nd"
-    [[ -n $ROT_NEW_IP ]] && msg+=$'\n'"新 IP：$ROT_NEW_IP"
-    msg+=$'\n'"证书：${CERT_RESULT:-未执行}"
-    msg+=$'\n'"vless：$ST_VLESS"
-    msg+=$'\n'"nowhere：$ST_NOWHERE"
     if [[ $kind == ok ]]; then
-        msg+=$'\n'"提示：用户需刷新订阅；nowhere 节点启动需要几分钟"
-    else
-        msg+=$'\n'"停在：${ROT_STEP}"
-        [[ -n $ROT_ERR ]] && msg+=$'\n'"原因说明：$ROT_ERR"
-        if kv_get "$DOMAIN_CONF" SYNC_PENDING >/dev/null; then msg+=$'\n'"节点同步没做完，下次运行 -auto 会自动继续"; fi
+        tg_send "检测到节点域名被墙，${name} 线路已自动更新域名ip，请在代理工具客户端更新订阅后使用。"
+        return 0
     fi
-    msg+=$'\n'"时间：$(tg_now)"
-    tg_send "$msg"
+    tg_send "⚠️ ${name} 线路自动换域名没有完全成功，请登录服务器查看。"
     return 0
-}
-
-# ---------- 群通知: 因 IP 被封而换域名成功后，往群里发一句话（不含 IP、域名等任何细节）----------
-tg_group_name() { kv_get "$DOMAIN_CONF" TG_GROUP_NAME || tg_name; }
-
-# 发一条群通知。参数: 文本。没设置群通知时什么都不做；失败只提示，不影响主流程
-tg_group_send() {
-    local text=$1 g i
-    g=$(kv_get "$CRED_FILE" TG_GROUP) || return 0
-    [[ -n $TG_TOKEN_V ]] || tg_load || return 0
-    for i in 1 2 3; do
-        if tg_call sendMessage --data-urlencode "chat_id=$g" --data-urlencode "text=$text" -d disable_web_page_preview=true; then
-            echo "  [通过] 已推送到群"; return 0
-        fi
-        (( i < 3 )) && sleep "$TG_RETRY_WAIT"
-    done
-    echo "${R}[提示] 群通知推送失败: $(jq -r '.description // empty' <<<"$TG_RES" 2>/dev/null | head -c 120)（不影响换域名）${N}"
-    return 1
-}
-
-# 有"待通知群"的标记时才发（只有检测到 IP 被封引起的换域名才会登记），发完（不管成功与否）清除标记，避免以后重复发
-tg_group_notice() {
-    kv_get "$DOMAIN_CONF" GROUP_NOTICE >/dev/null || return 0
-    kv_del "$DOMAIN_CONF" GROUP_NOTICE
-    tg_group_send "🔄 监测到节点ip被墙，$(tg_group_name) 线路已自动切换，请更新订阅后使用。"
-    return 0
-}
-
-# 菜单 10 -> 4: 设置群通知
-tg_group_setup() {
-    local g title name
-    tg_load || { echo "请先用 1 设置机器人（群通知使用同一个机器人）"; return 1; }
-    echo "请先把机器人拉进群（只要能发言就行，不需要管理员权限）。群 ID 是 -100 开头的负数"
-    read -rp "请输入群 ID（直接回车取消）: " g
-    g=$(echo "$g" | tr -d '[:space:]')
-    [[ -n $g ]] || { echo "已取消"; return 0; }
-    [[ $g =~ ^-[0-9]+$ ]] || { err "群 ID 格式不对（应是 -100 开头的负数）"; return 1; }
-    if ! tg_call getChat -d "chat_id=$g"; then
-        err "读不到这个群: $(jq -r '.description // empty' <<<"$TG_RES" 2>/dev/null | head -c 100)（请确认机器人已经在群里）"; return 1
-    fi
-    title=$(jq -r '.result.title // "?"' <<<"$TG_RES")
-    echo "群名称: $title"
-    read -rp "群里显示的线路名（直接回车 = $(tg_name)）: " name
-    name=$(echo "$name" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
-    confirm "向群「$title」发一条测试消息并保存？" || { echo "已取消"; return 0; }
-    if tg_call sendMessage --data-urlencode "chat_id=$g" --data-urlencode "text=🔔 群通知测试（请忽略）" -d disable_web_page_preview=true; then
-        kv_set "$CRED_FILE" TG_GROUP "$g" 600 || { err "保存失败"; return 1; }
-        if [[ -n $name ]]; then kv_set "$DOMAIN_CONF" TG_GROUP_NAME "$name" 644; else kv_del "$DOMAIN_CONF" TG_GROUP_NAME; fi
-        echo "已保存。以后检测到 IP 被封并换域名成功时，会往这个群发一句话"
-    else
-        err "测试消息没发出去: $(jq -r '.description // empty' <<<"$TG_RES" 2>/dev/null | head -c 100)（群里是否允许机器人发言？），没有保存"
-        return 1
-    fi
 }
 
 # 菜单 10: Telegram 推送设置
@@ -1605,28 +1535,17 @@ tg_menu() {
         else
             echo "Telegram 推送: 未设置"
         fi
-        if kv_get "$CRED_FILE" TG_GROUP >/dev/null; then
-            echo "群通知: ${G}已设置${N}（群 ID $(kv_get "$CRED_FILE" TG_GROUP)，线路名 $(tg_group_name)）"
-        else
-            echo "群通知: 未设置"
-        fi
         echo "  1. 设置或修改"
         echo "  2. 发送测试消息"
         echo "  3. 删除设置"
-        echo "  4. 设置群通知（IP 被封换域名成功后，往群里发一句话）"
-        echo "  5. 发送群通知测试"
-        echo "  6. 删除群通知"
         echo "  0. 返回"
-        read -rp "请选择 [0-6]: " c || return 0
+        read -rp "请选择 [0-3]: " c || return 0
         case $c in
             1) tg_setup ;;
             2) if tg_load; then tg_send "🔔 测试消息
 服务器：$(tg_name)
 时间：$(tg_now)"; else echo "还没有设置"; fi ;;
-            3) if confirm "确认删除 Telegram 推送设置？"; then kv_del "$CRED_FILE" TG_TOKEN; kv_del "$CRED_FILE" TG_CHAT; kv_del "$DOMAIN_CONF" TG_NAME; kv_del "$CRED_FILE" TG_GROUP; kv_del "$DOMAIN_CONF" TG_GROUP_NAME; kv_del "$DOMAIN_CONF" GROUP_NOTICE; echo "已删除"; fi ;;
-            4) tg_group_setup ;;
-            5) if kv_get "$CRED_FILE" TG_GROUP >/dev/null; then tg_group_send "🔔 群通知测试（请忽略）"; else echo "还没有设置群通知"; fi ;;
-            6) if confirm "确认删除群通知设置？"; then kv_del "$CRED_FILE" TG_GROUP; kv_del "$DOMAIN_CONF" TG_GROUP_NAME; kv_del "$DOMAIN_CONF" GROUP_NOTICE; echo "已删除"; fi ;;
+            3) if confirm "确认删除 Telegram 推送设置？"; then kv_del "$CRED_FILE" TG_TOKEN; kv_del "$CRED_FILE" TG_CHAT; kv_del "$DOMAIN_CONF" TG_NAME; echo "已删除"; fi ;;
             0|"") return 0 ;;
             *) echo "输入无效" ;;
         esac
@@ -1899,6 +1818,16 @@ rotate_nowhere_finish() {
 }
 
 # 补删上次没删掉的旧域名（需要已经登录 Cloudflare）
+# 旧域名的单域名证书不再续签（避免旧证书续签后覆盖当前证书文件）。主域名（泛域名证书）不动
+acme_forget() {
+    local od=$1
+    [[ -x $ACME_SH ]] || return 0
+    [[ $(cert_base "$od") != "$od" ]] || return 0
+    "$ACME_SH" --remove -d "$od" --ecc >/dev/null 2>&1
+    rm -rf "${ACME_SH%/*}/${od}_ecc" "${ACME_SH%/*}/${od}" 2>/dev/null
+    return 0
+}
+
 cleanup_old_domain() {
     local od cur
     od=$(kv_get "$DOMAIN_CONF" OLD_DOMAIN) || return 0
@@ -1907,6 +1836,7 @@ cleanup_old_domain() {
     echo "发现上次没删除的旧域名 $od，现在补删..."
     if delete_domain_records "$od"; then
         kv_del "$DOMAIN_CONF" OLD_DOMAIN
+        acme_forget "$od"
     else
         echo "${R}[提示] 旧域名 $od 这次没删成，下次运行会再试${N}"
     fi
@@ -1960,24 +1890,12 @@ rotate_resume_pending() {
     if rotate_nowhere_host "$nd" && rotate_nowhere_finish; then nst="已改域名并重装（启动需几分钟）"; else nst="没有完成"; nfail=1; fi
     if (( vfail || nfail )); then
         err "节点同步这次仍没完成（vless: $vst；nowhere: $nst），下次运行会再试"
-        tg_send "⚠️ $(tg_name) 补同步没有全部完成
-当前域名：$nd
-证书：${CERT_RESULT:-未执行}
-vless：$vst
-nowhere：$nst
-下次运行 -auto 会自动再试
-时间：$(tg_now)"
+        tg_send "⚠️ $(tg_name) 线路补同步没有全部完成，请登录服务器查看。"
         return 1
     fi
     kv_del "$DOMAIN_CONF" SYNC_PENDING
     echo "  [通过] 节点同步完成"
-    tg_send "✅ $(tg_name) 上次没做完的节点同步已完成
-当前域名：$nd
-证书：${CERT_RESULT:-未执行}
-vless：$vst
-nowhere：$nst
-时间：$(tg_now)"
-    tg_group_notice
+    tg_send "$(tg_name) 线路节点同步已完成，请在代理工具客户端更新订阅后使用。"
 }
 
 # 换域名主流程。参数: 要使用的新 IP（IPv4）
@@ -2030,7 +1948,6 @@ rotate_core() {
     save_domain "$nd" || { rotate_stop "记录新域名失败"; return 1; }
     kv_set "$DOMAIN_CONF" OLD_DOMAIN "$ROT_OLD" 644
     kv_set "$DOMAIN_CONF" SYNC_PENDING 1 644
-    (( ROT_BLOCKED )) && kv_set "$DOMAIN_CONF" GROUP_NOTICE 1 644
     kv_del "$DOMAIN_CONF" PENDING_DOMAIN
     ROT_RECORDED=1 ROT_DEL_PENDING=1
     trap 'rotate_on_exit' EXIT
@@ -2071,7 +1988,6 @@ rotate_core() {
     echo "提示: 用户需要刷新订阅才能拿到新域名；nowhere 节点启动需要几分钟。"
     trap - EXIT INT TERM HUP
     tg_notify_rotate ok
-    tg_group_notice
 }
 
 # 手动换域名（菜单 9 / -rotate）: 测速选最优 IP，然后走换域名流程。参数: yes = 不再确认
@@ -2111,7 +2027,7 @@ rotate_manual() {
     if [[ $yes != yes ]]; then
         confirm "确认换域名？（新增随机子域名 → 泛域名证书 → 改 vless 和 nowhere 节点并重装 → 最后删除旧域名 $domain）" || { echo "已取消"; return 0; }
     fi
-    ROT_REASON="手动换域名" ROT_OLD_IP=$old_ip ROT_BLOCKED=0
+    ROT_REASON="手动换域名" ROT_OLD_IP=$old_ip
     rotate_core "$new_ip"
 }
 
