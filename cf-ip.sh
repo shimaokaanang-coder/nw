@@ -1427,9 +1427,23 @@ tg_now() { date '+%Y-%m-%d %H:%M %Z'; }
 # 换域名结果推送。参数: ok | fail
 # 证书步骤的"软"版本（换域名用）: 申请失败不中断。现有泛域名证书有效就沿用，没有也继续（vless 不需要证书）。永远返回 0
 issue_cert_soft() {
-    local d=$1 p end
+    local d=$1 p end dre left
+    p=$(cert_base "$d"); dre=${p//./\\.}
+    CERT_RESULT="" CERT_WHY=""
+    # 目录里已有覆盖 *.主域名、密钥匹配、没过期的证书: 直接使用，不再向 Let's Encrypt 申请（避免撞频率限制）
+    if [[ -s $CERT_DIR/cert.crt && -s $CERT_DIR/private.key ]] \
+       && openssl x509 -in "$CERT_DIR/cert.crt" -noout -text 2>/dev/null | grep -qiE "DNS:\*\.${dre}(,|$|[[:space:]])" \
+       && openssl x509 -in "$CERT_DIR/cert.crt" -noout -checkend 0 >/dev/null 2>&1 \
+       && [[ $(openssl x509 -in "$CERT_DIR/cert.crt" -noout -pubkey 2>/dev/null | sha256sum) == \
+             $(openssl pkey -in "$CERT_DIR/private.key" -pubout 2>/dev/null | sha256sum) ]]; then
+        end=$(openssl x509 -in "$CERT_DIR/cert.crt" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
+        CERT_RESULT="沿用目录里现有的泛域名证书（*.$p，到期 $end），没有重新申请"
+        echo "  [通过] $CERT_DIR 里已有有效的泛域名证书（*.$p，到期 $end），直接使用，不重新申请"
+        openssl x509 -in "$CERT_DIR/cert.crt" -noout -checkend 604800 >/dev/null 2>&1 \
+            || echo "  ${R}[提示] 这张证书 7 天内到期，请确认 acme.sh 的自动续签正常${N}"
+        return 0
+    fi
     issue_cert "$d" && return 0
-    p=$(cert_base "$d")
     end=$(openssl x509 -in "$CERT_DIR/cert.crt" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
     if [[ -s $CERT_DIR/cert.crt ]] && openssl x509 -in "$CERT_DIR/cert.crt" -noout -checkend 0 >/dev/null 2>&1 \
        && openssl x509 -in "$CERT_DIR/cert.crt" -noout -ext subjectAltName 2>/dev/null | grep -qF "DNS:*.$p"; then
@@ -1875,16 +1889,29 @@ rotate_resume_pending() {
     rotate_ready || return 1
     echo
     echo "${R}[继续] 上次换域名的节点同步没有做完，现在对当前域名 $nd 继续...${N}"
-    issue_cert_soft "$nd" && rotate_vless_host "$nd" && rotate_nowhere_host "$nd" \
-        && rotate_vless_finish && rotate_nowhere_finish \
-        || { err "节点同步这次仍没完成，下次运行会再试"; return 1; }
+    local vst="" nst="" vfail=0 nfail=0
+    CERT_RESULT="" ST_VLESS="" ST_NOWHERE=""
+    if rotate_vless_host "$nd" && rotate_vless_finish; then vst="已改域名并重装，已启用"; else vst="没有完成"; vfail=1; fi
+    issue_cert_soft "$nd"
+    if rotate_nowhere_host "$nd" && rotate_nowhere_finish; then nst="已改域名并重装（启动需几分钟）"; else nst="没有完成"; nfail=1; fi
+    if (( vfail || nfail )); then
+        err "节点同步这次仍没完成（vless: $vst；nowhere: $nst），下次运行会再试"
+        tg_send "⚠️ $(tg_name) 补同步没有全部完成
+当前域名：$nd
+证书：${CERT_RESULT:-未执行}
+vless：$vst
+nowhere：$nst
+下次运行 -auto 会自动再试
+时间：$(tg_now)"
+        return 1
+    fi
     kv_del "$DOMAIN_CONF" SYNC_PENDING
     echo "  [通过] 节点同步完成"
     tg_send "✅ $(tg_name) 上次没做完的节点同步已完成
 当前域名：$nd
 证书：${CERT_RESULT:-未执行}
-vless：已改域名并重装，已启用
-nowhere：已改域名并重装（启动需几分钟）
+vless：$vst
+nowhere：$nst
 时间：$(tg_now)"
 }
 
@@ -1946,22 +1973,29 @@ rotate_core() {
     ROT_STEP="2/7 修改出口 IP"
     set_outbound_ip "$new_ip" noask || echo "${R}[提示] 出口 IP 没有设置成功，继续后面的步骤${N}"
 
-    ROT_STEP="3/7 泛域名证书"
+    # vless 不需要证书，先同步；之后处理证书（目录里已有有效泛域名证书就不再申请）；最后同步 nowhere。两边互不阻塞，任何一边失败都会继续另一边
+    local vfail=0 nfail=0
+    ROT_STEP="3/7 vless: 修改节点域名、重装 xboard-node、确保启用"
+    if rotate_vless_host "$nd"; then
+        ST_VLESS="已改域名，待重装"
+        if rotate_vless_finish; then ST_VLESS="已改域名并重装，已启用"; else ST_VLESS="重装或启用失败"; vfail=1; fi
+    else
+        ST_VLESS="改域名失败"; vfail=1
+    fi
+
+    ROT_STEP="4/7 泛域名证书"
     issue_cert_soft "$nd"
 
-    ROT_STEP="4/7 修改 vless 和 nowhere 节点的域名"
-    rotate_vless_host "$nd" || { ST_VLESS="改域名失败"; rotate_stop "vless 节点处理失败"; return 1; }
-    ST_VLESS="已改域名，待重装"
-    rotate_nowhere_host "$nd" || { ST_NOWHERE="改域名失败"; rotate_stop "nowhere 节点处理失败"; return 1; }
-    ST_NOWHERE="已改域名，待重装"
-
-    ROT_STEP="5/7 重装 xboard-node 并确保 vless 节点启用"
-    rotate_vless_finish || { ST_VLESS="重装或启用失败"; rotate_stop "vless 重装或启用失败"; return 1; }
-    ST_VLESS="已改域名并重装，已启用"
-
-    ROT_STEP="6/7 重装 nowhere-agent"
-    rotate_nowhere_finish || { ST_NOWHERE="重装失败"; rotate_stop "nowhere 重装失败"; return 1; }
-    ST_NOWHERE="已改域名并重装（启动需几分钟）"
+    ROT_STEP="5/7 nowhere: 修改节点域名、重装 nowhere-agent"
+    if rotate_nowhere_host "$nd"; then
+        ST_NOWHERE="已改域名，待重装"
+        if rotate_nowhere_finish; then ST_NOWHERE="已改域名并重装（启动需几分钟）"; else ST_NOWHERE="重装失败"; nfail=1; fi
+    else
+        ST_NOWHERE="改域名失败"; nfail=1
+    fi
+    if (( vfail || nfail )); then
+        rotate_stop "节点同步没有全部完成（vless: $ST_VLESS；nowhere: $ST_NOWHERE）"; return 1
+    fi
 
     kv_del "$DOMAIN_CONF" SYNC_PENDING
     ROT_STEP="7/7 删除旧域名解析"
