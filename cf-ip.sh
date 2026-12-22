@@ -1244,6 +1244,79 @@ AUTO_MIN_OK=${AUTO_MIN_OK:-1}
 AUTO_RETEST_SECS=${AUTO_RETEST_SECS:-30}   # 判定不通后，等多少秒复测
 
 # 测试每个本机 IPv4 的连通数，结果存入 OKC[序号]（序号与 IPS 对应）
+# ---------- 没有可用 IP 时隐藏 vless 节点 ----------
+# 节点当前是否显示。返回 0=显示 1=隐藏 2=读取失败。参数: 节点ID（需要已登录 Xboard）
+xb_node_visible() {
+    local id=$1 node
+    xb_call GET "/api/v2/$XB_PATH/server/manage/getNodes" 2>/dev/null || return 2
+    node=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$XB_RES")
+    [[ -n $node ]] || return 2
+    jq -e 'def b: if type=="boolean" then . elif type=="number" then (. != 0) else (. == "1" or . == "true") end; (.show | b)' >/dev/null 2>&1 <<<"$node"
+    case $? in 0) return 0 ;; 1) return 1 ;; *) return 2 ;; esac
+}
+
+# 隐藏节点（show=false），回读确认。参数: 节点ID
+xb_hide_node() {
+    local id=$1 api2 node payload
+    api2="/api/v2/$XB_PATH/server"
+    xb_call GET "$api2/manage/getNodes" || return 1
+    node=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$XB_RES")
+    [[ -n $node ]] || { err "Xboard 里没有 ID 为 $id 的节点"; return 1; }
+    payload=$(xb_payload "$node" "$(jq -r '.host' <<<"$node")" | jq -c '.show = false')
+    xb_call POST "$api2/manage/save" "$payload" || return 1
+    xb_node_visible "$id"
+    (( $? == 1 )) || { err "已提交隐藏，但回读时节点 $id 仍是显示状态"; return 1; }
+}
+
+# 刷新隐藏状态 HIDE_ST（空 / hidden / admin_opened）。我们隐藏过但节点现在是显示的 = 管理员手动打开了，记为 admin_opened，之后不再隐藏
+HIDE_ST=""
+hide_state_refresh() {
+    local id
+    HIDE_ST=$(kv_get "$DOMAIN_CONF" HIDE_STATE) || HIDE_ST=""
+    [[ $HIDE_ST == hidden ]] || return 0
+    id=$(kv_get "$DOMAIN_CONF" VLESS_NODE_ID) || return 0
+    kv_get "$CRED_FILE" XB_LOGIN >/dev/null || return 0
+    xb_login >/dev/null 2>&1 || return 0
+    xb_node_visible "$id"
+    if (( $? == 0 )); then
+        HIDE_ST=admin_opened
+        kv_set "$DOMAIN_CONF" HIDE_STATE admin_opened 644
+        echo "节点 $id 之前被脚本隐藏，现在是显示状态（管理员手动打开了），不会再自动隐藏。"
+    fi
+}
+
+# 确认没有可用 IP 时调用: 需要的话隐藏节点。节点现在是隐藏的返回 0，否则返回 1
+hide_node_if_needed() {
+    local id rc
+    hide_state_refresh
+    if [[ $HIDE_ST == admin_opened ]]; then echo "管理员手动打开过节点，这次不再自动隐藏。"; return 1; fi
+    id=$(kv_get "$DOMAIN_CONF" VLESS_NODE_ID) || { echo "（没有记录 vless 节点 ID，不隐藏节点）"; return 1; }
+    kv_get "$CRED_FILE" XB_LOGIN >/dev/null || { echo "（没有记录 Xboard 后台账号，不隐藏节点）"; return 1; }
+    xb_login >/dev/null 2>&1 || { echo "${R}[提示] 登录 Xboard 失败，没有隐藏节点${N}"; return 1; }
+    xb_node_visible "$id"; rc=$?
+    case $rc in
+        1) kv_set "$DOMAIN_CONF" HIDE_STATE hidden 644; echo "节点 $id 已经是隐藏状态"; return 0 ;;
+        0) if xb_hide_node "$id"; then
+               kv_set "$DOMAIN_CONF" HIDE_STATE hidden 644
+               echo "  [通过] 没有可用 IP，已在 Xboard 后台隐藏 vless 节点 $id（有可用 IP 后会自动换域名并重新显示）"; return 0
+           fi
+           echo "${R}[提示] 隐藏节点没有成功${N}"; return 1 ;;
+        *) echo "${R}[提示] 读取 Xboard 节点状态失败，没有隐藏节点${N}"; return 1 ;;
+    esac
+}
+
+# 复测后仍然没有可用 IP: 隐藏节点并推送
+no_usable_handler() {
+    local msg
+    echo "${R}[提示] 没有可用的连通 IP：所有 IPv4 到三网节点都不通（至少要通 ${AUTO_MIN_OK} 个）。解析和出口 IP 都没有改动。${N}"
+    if hide_node_if_needed; then
+        msg="$(tg_name) 节点被墙❌，所有 IP 都不通，已隐藏节点，需要处理。"
+    else
+        msg="$(tg_name) 节点被墙❌，所有 IP 都不通，需要处理。"
+    fi
+    tg_alert_once NOUSABLE 6 "$msg"
+}
+
 probe_counts() {
     local i j host port tmp status okc
     OKC=()
@@ -1334,13 +1407,28 @@ auto_change() {
     done
     echo
 
-    # 4. 选最优: 连通数最多；并列时优先当前解析的 IP，其次当前默认出口，再其次靠前的
+    # 4. 没有可用 IP? 先等一会儿复测，避免一时的网络波动误判
     if ! pick_best; then
-        echo "${R}[提示] 没有可用的连通 IP：所有 IPv4 到三网节点都不通（至少要通 ${AUTO_MIN_OK} 个）。解析和出口 IP 都没有改动。${N}"
-        tg_alert_once NOUSABLE 6 "🚨 $(tg_name) 线路所有 IP 都不通，无法自动换域名，请处理。"
-        return 2
+        echo "${R}没有可用的连通 IP${N}，${AUTO_RETEST_SECS} 秒后复测..."
+        sleep "$AUTO_RETEST_SECS"
+        probe_counts || return 1
+        if ! pick_best; then
+            no_usable_handler
+            return 2
+        fi
+        echo "复测后有可用 IP 了，继续。"
     fi
-    kv_get "$DOMAIN_CONF" TG_LAST_NOUSABLE >/dev/null && kv_del "$DOMAIN_CONF" TG_LAST_NOUSABLE
+    kv_del "$DOMAIN_CONF" TG_LAST_NOUSABLE
+
+    # 4.5 之前因为没有可用 IP 隐藏过节点，现在有可用 IP 了: 直接换域名并重新显示节点
+    hide_state_refresh
+    if [[ $HIDE_ST == hidden ]]; then
+        echo "${G}之前因没有可用 IP 隐藏了节点，现在有可用 IP 了${N}，执行换域名并重新显示节点。"
+        rotate_ready || return 1
+        ROT_REASON="之前没有可用 IP，现在恢复" ROT_OLD_IP=${old_ip}
+        rotate_core "${IPS[$pick]}"
+        return $?
+    fi
 
     # 5. 检测: 当前解析的 IP 对所有节点都不通 → 等一会儿复测，仍然全部不通就判定被封，执行换域名（同菜单 9）
     oi=-1
@@ -1357,6 +1445,8 @@ auto_change() {
     fi
     if (( OKC[oi] > 0 )); then
         echo "${G}当前 IP 正常${N}（${OKC[oi]}/${total} 个节点能通），无需换域名。"
+        [[ $HIDE_ST == admin_opened ]] && kv_del "$DOMAIN_CONF" HIDE_STATE
+        kv_del "$DOMAIN_CONF" TG_LAST_BLOCK
         return 0
     fi
     echo "${R}当前检测的 IP $tip 对 ${total} 个节点全部不通${N}，${AUTO_RETEST_SECS} 秒后复测..."
@@ -1364,15 +1454,14 @@ auto_change() {
     probe_counts || return 1
     if (( OKC[oi] > 0 )); then
         echo "复测恢复（${OKC[oi]}/${total} 通），不判定被封，没有改动。"
+        [[ $HIDE_ST == admin_opened ]] && kv_del "$DOMAIN_CONF" HIDE_STATE
+        kv_del "$DOMAIN_CONF" TG_LAST_BLOCK
         return 0
     fi
-    pick_best || {
-        echo "${R}[提示] 复测后没有可用的连通 IP，没有改动。${N}"
-        tg_alert_once NOUSABLE 6 "🚨 $(tg_name) 线路所有 IP 都不通，无法自动换域名，请处理。"
-        return 2
-    }
+    pick_best || { no_usable_handler; return 2; }
     echo "复测仍然全部不通，判定 IP 被封，开始换域名"
-    rotate_ready || { echo "${R}[提示] 缺少换域名所需的记录，请先到菜单 4 记录 Xboard 登录、nowhere token 和两个节点 ID。没有改动。${N}"; return 1; }
+    rotate_ready || { echo "${R}[提示] 缺少换域名所需的记录，请先到菜单 4 记录 Xboard 登录和 vless 节点 ID。没有改动。${N}"; return 1; }
+    tg_alert_once BLOCK 6 "$(tg_name) 节点被墙❌，正在自动修复。"
     ROT_REASON="当前 IP $tip 对 ${total} 个节点全部不通（已复测）" ROT_OLD_IP=${old_ip:-$tip}
     rotate_core "${IPS[$pick]}"
 }
@@ -1452,23 +1541,26 @@ issue_cert_soft() {
     return 0
 }
 
-ROT_REASON="" ROT_OLD_IP="" ROT_NEW_IP="" ROT_ERR="" CERT_RESULT="" CERT_WHY="" ST_VLESS="未执行" ST_NOWHERE="未执行"
+ROT_INTERACTIVE=0 ROT_REASON="" ROT_OLD_IP="" ROT_NEW_IP="" ROT_ERR="" CERT_RESULT="" CERT_WHY="" ST_VLESS="未执行" ST_NOWHERE="未执行"
 tg_notify_rotate() {
-    local kind=$1 name nd od msg
+    local name
     tg_load || return 0
     name=$(tg_name)
-    nd=$(saved_domain 2>/dev/null)
-    if (( ROT_RECORDED )); then
-        if kv_get "$DOMAIN_CONF" OLD_DOMAIN >/dev/null; then od="没有删成（下次运行会自动补删）"; else od="已删除"; fi
+    if [[ $ST_VLESS == *已启用* ]]; then
+        tg_send "⚠️ ${name} 线路 nowhere 没有同步完成，请登录服务器查看。"
     else
-        nd="（还没有建立成功）"; od="保持不动"
+        tg_send "⚠️ ${name} 线路自动换域名没有完全成功，请登录服务器查看。"
     fi
-    if [[ $kind == ok ]]; then
-        tg_send "检测到节点域名被墙，${name} 线路已自动更新域名ip，请在代理工具客户端更新订阅后使用。"
-        return 0
-    fi
-    tg_send "⚠️ ${name} 线路自动换域名没有完全成功，请登录服务器查看。"
     return 0
+}
+
+# vless 节点已重装并启用: 马上推送修复成功，清掉隐藏状态和"被墙"提醒的去重记录（不等 nowhere 等后续步骤）
+vless_ok_notify() {
+    kv_set "$DOMAIN_CONF" SYNC_VLESS_DONE 1 644
+    kv_del "$DOMAIN_CONF" HIDE_STATE
+    kv_del "$DOMAIN_CONF" TG_LAST_BLOCK
+    kv_del "$DOMAIN_CONF" TG_LAST_NOUSABLE
+    tg_send "$(tg_name)节点修复成功✅，用户需更新订阅获取。"
 }
 
 # 菜单 10: Telegram 推送设置
@@ -1552,6 +1644,137 @@ tg_menu() {
     done
 }
 
+# ---------- 11. 添加服务器 IP（服务商额外给的 IP，/32，开机自动恢复）----------
+EXTRA_UNIT=${EXTRA_UNIT:-/etc/systemd/system/add-extra-ips.service}
+
+# 已配置的额外 IP，每行: IP 网卡（读自 add-extra-ips.service，所以手工配置过的也认）
+extra_list() {
+    [[ -f $EXTRA_UNIT ]] || return 0
+    sed -nE 's/^ExecStart=.* addr (replace|add) ([0-9.]+)\/32 dev ([^ ]+).*/\2 \3/p' "$EXTRA_UNIT"
+}
+
+# 按列表重写服务文件并设为开机自启。参数: 若干 "IP 网卡"。列表为空则停用并删除服务
+extra_write() {
+    local ipbin item ip dev
+    ipbin=$(command -v ip)
+    if (( $# == 0 )); then
+        systemctl disable --now add-extra-ips.service >/dev/null 2>&1
+        rm -f "$EXTRA_UNIT"
+        systemctl daemon-reload >/dev/null 2>&1
+        return 0
+    fi
+    {
+        printf '[Unit]\nDescription=Add extra IPs\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\n'
+        for item in "$@"; do
+            read -r ip dev <<<"$item"
+            echo "ExecStart=$ipbin addr replace $ip/32 dev $dev"
+        done
+        printf '\n[Install]\nWantedBy=multi-user.target\n'
+    } > "$EXTRA_UNIT" || { err "写入 $EXTRA_UNIT 失败"; return 1; }
+    systemctl daemon-reload >/dev/null 2>&1
+    systemctl enable add-extra-ips.service >/dev/null 2>&1
+    return 0
+}
+
+valid_ipv4() {
+    local ip=$1 o
+    [[ $ip =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    for o in ${ip//./ }; do (( 10#$o <= 255 )) || return 1; done
+    o=${ip%%.*}
+    (( 10#$o != 0 && 10#$o != 127 && 10#$o < 224 ))
+}
+
+extra_add() {
+    local dev ip items=() line l_ip l_dev
+    dev=$(ip -4 route show default | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1);exit}}')
+    [[ -n $dev ]] || { err "找不到默认路由的网卡"; return 1; }
+    while read -r line; do [[ -n $line ]] && items+=("$line"); done < <(extra_list)
+    echo "新 IP 会以 /32 添加到网卡 $dev，并设为开机自动恢复（服务 add-extra-ips）。"
+    while true; do
+        read -rp "请输入要添加的 IPv4 地址（直接回车结束）: " ip || break
+        ip=$(echo "$ip" | tr -d '[:space:]')
+        [[ -z $ip ]] && break
+        if ! valid_ipv4 "$ip"; then echo "IP 格式不对，请重新输入"; continue; fi
+        if ip -4 -o addr show | grep -qE "inet ${ip//./\\.}/"; then
+            echo "$ip 已经在本机上了，不重复添加"
+        else
+            ip addr replace "$ip/32" dev "$dev" || { err "添加 $ip 失败"; continue; }
+            items+=("$ip $dev")
+            extra_write "${items[@]}" || continue
+            echo "  [通过] 已添加 $ip（网卡 $dev），重启后会自动恢复"
+            echo -n "  以该 IP 访问外网: "
+            curl -4 -sS -m 10 --interface "$ip" https://api.ipify.org 2>&1 | head -c 80; echo
+        fi
+        confirm "是否继续添加 IP？" || break
+    done
+    load_ips
+    echo
+    show_ips
+}
+
+extra_show() {
+    local n=0 ip dev st
+    while read -r ip dev; do
+        [[ -n $ip ]] || continue
+        n=$((n+1))
+        if ip -4 -o addr show | grep -qE "inet ${ip//./\\.}/"; then st="在线"; else st="${R}不在网卡上${N}"; fi
+        echo "$n. $ip  网卡 $dev  $st"
+    done < <(extra_list)
+    (( n )) || echo "还没有通过脚本或 add-extra-ips 服务添加过额外 IP"
+}
+
+extra_del() {
+    local items=() line sel i ip dev keep=() src del n
+    while read -r line; do [[ -n $line ]] && items+=("$line"); done < <(extra_list)
+    (( ${#items[@]} )) || { echo "没有可删除的额外 IP"; return 0; }
+    for i in "${!items[@]}"; do echo "$((i+1)). ${items[$i]}"; done
+    read -rp "请输入要删除的序号（多个用空格分隔，回车取消）: " sel
+    [[ -n $sel ]] || { echo "已取消"; return 0; }
+    src=$(current_src); [[ -f $SRC_CONF ]] && src+=" $(sed -n 's/^IP=//p' "$SRC_CONF" | tr -d '"')"
+    del=()
+    for n in $sel; do
+        [[ $n =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#items[@]} )) || { echo "序号 $n 无效，已忽略"; continue; }
+        read -r ip dev <<<"${items[$((n-1))]}"
+        if [[ " $src " == *" $ip "* ]]; then
+            echo "${R}$ip 正在作为出口 IP 使用，请先用菜单 6 换成别的 IP，再删除它${N}"; continue
+        fi
+        del+=("$((n-1))")
+    done
+    (( ${#del[@]} )) || { echo "没有可删除的"; return 0; }
+    confirm "确认删除选中的 ${#del[@]} 个 IP？" || { echo "已取消"; return 0; }
+    for i in "${!items[@]}"; do
+        if [[ " ${del[*]} " == *" $i "* ]]; then
+            read -r ip dev <<<"${items[$i]}"
+            ip addr del "$ip/32" dev "$dev" 2>/dev/null
+            echo "  [通过] 已删除 $ip"
+        else
+            keep+=("${items[$i]}")
+        fi
+    done
+    extra_write "${keep[@]}"
+    load_ips
+}
+
+extra_menu() {
+    local c
+    while true; do
+        echo
+        echo "添加服务器 IP"
+        echo "  1. 添加 IP（可连续添加多个）"
+        echo "  2. 查看已添加的 IP"
+        echo "  3. 删除已添加的 IP"
+        echo "  0. 返回"
+        read -rp "请选择 [0-3]: " c || return 0
+        case $c in
+            1) extra_add ;;
+            2) extra_show ;;
+            3) extra_del ;;
+            0|"") return 0 ;;
+            *) echo "输入无效" ;;
+        esac
+    done
+}
+
 # ---------- 9. 换域名（IP 被封时: 新随机子域名 → 泛域名证书 → 改 vless / nowhere 节点并重装 → 删旧域名）----------
 NW_SCRIPT_URL=${NW_SCRIPT_URL:-https://raw.githubusercontent.com/shimaokaanang-coder/nw/main/nowhere-agent-19.sh}
 NW_TOKEN_V="" NW_PANEL_V="" NW_RES=""
@@ -1603,7 +1826,7 @@ rotate_setup() {
 
     if ! kv_get "$CRED_FILE" NW_TOKEN >/dev/null; then
         echo
-        echo "[记录] 需要 nowhere 插件的管理 token（只记录一次）"
+        echo "[记录] nowhere 插件的管理 token（可选，不用 nowhere 就回车跳过；只记录一次）"
         read -rsp "请输入 nowhere 管理 token（直接回车跳过）: " s; echo
         s=${s%$'\r'}
         if [[ -n $s ]]; then
@@ -1647,7 +1870,7 @@ rotate_setup() {
 
     if ! kv_get "$DOMAIN_CONF" NOWHERE_NODE_ID >/dev/null; then
         echo
-        read -rp "请输入 nowhere 节点 ID（nowhere 管理页里的节点 ID，直接回车跳过）: " v
+        read -rp "请输入 nowhere 节点 ID（可选，nowhere 管理页里的节点 ID，直接回车跳过）: " v
         if [[ -n $v ]]; then
             nm=""
             if [[ ! $v =~ ^[0-9]+$ ]]; then
@@ -1667,16 +1890,25 @@ rotate_setup() {
     fi
 }
 
-# 换域名所需的记录是否齐全
+# 换域名所需的记录是否齐全（nowhere 是可选的，不要求）
 rotate_ready() {
     local miss=()
     kv_get "$DOMAIN_CONF" VLESS_NODE_ID >/dev/null || miss+=("vless 节点 ID")
-    kv_get "$DOMAIN_CONF" NOWHERE_NODE_ID >/dev/null || miss+=("nowhere 节点 ID")
-    kv_get "$DOMAIN_CONF" NW_PANEL >/dev/null || miss+=("nowhere 面板地址")
     kv_get "$CRED_FILE" XB_LOGIN >/dev/null || miss+=("Xboard 后台账号")
-    kv_get "$CRED_FILE" NW_TOKEN >/dev/null || miss+=("nowhere 管理 token")
     (( ${#miss[@]} == 0 )) && return 0
     err "换域名还缺少记录: ${miss[*]}。请先到菜单 4，按提示输入一次"
+}
+
+# nowhere 是否可用: 记录了面板地址、token 和节点 ID，并且在 nowhere 管理页里能找到这个节点 ID。结果: NW_ON=1/0，不可用时 NW_WHY 是原因
+NW_ON=0 NW_WHY=""
+nw_check() {
+    local id
+    NW_ON=0 NW_WHY=""
+    id=$(kv_get "$DOMAIN_CONF" NOWHERE_NODE_ID) || { NW_WHY="没有记录 nowhere 节点 ID（可选）"; return 1; }
+    nw_load 2>/dev/null || { NW_WHY="没有记录 nowhere 的 token 或面板地址"; return 1; }
+    nw_call GET /api/v1/nowhere/admin/nodes 2>/dev/null || { NW_WHY="连不上 nowhere 管理页"; return 1; }
+    jq -e --argjson id "$id" '.data[]? | select(.id==$id)' >/dev/null 2>&1 <<<"$NW_RES" || { NW_WHY="nowhere 里找不到节点 ID $id"; return 1; }
+    NW_ON=1
 }
 
 # 删除某个域名在 Cloudflare 的全部解析记录（A/AAAA/CNAME），并回读确认。参数: 域名
@@ -1875,7 +2107,7 @@ rotate_stop() {
 rotate_interrupted() { trap - EXIT INT TERM HUP; rotate_stop "脚本被中断（收到终止信号）"; exit 130; }
 rotate_on_exit() { trap - EXIT INT TERM HUP; (( ROT_DEL_PENDING )) && rotate_stop "脚本异常退出"; return 0; }
 
-# 上次换域名后节点同步没做完（SYNC_PENDING）时，对当前域名继续完成: 证书 → 改两个节点的域名 → 重装并启用
+# 上次换域名后节点同步没做完（SYNC_PENDING）时，对当前域名继续完成: vless → （有 nowhere 时）证书和 nowhere
 rotate_resume_pending() {
     local nd
     kv_get "$DOMAIN_CONF" SYNC_PENDING >/dev/null || return 0
@@ -1883,19 +2115,25 @@ rotate_resume_pending() {
     rotate_ready || return 1
     echo
     echo "${R}[继续] 上次换域名的节点同步没有做完，现在对当前域名 $nd 继续...${N}"
-    local vst="" nst="" vfail=0 nfail=0
-    CERT_RESULT="" ST_VLESS="" ST_NOWHERE=""
-    if rotate_vless_host "$nd" && rotate_vless_finish; then vst="已改域名并重装，已启用"; else vst="没有完成"; vfail=1; fi
-    issue_cert_soft "$nd"
-    if rotate_nowhere_host "$nd" && rotate_nowhere_finish; then nst="已改域名并重装（启动需几分钟）"; else nst="没有完成"; nfail=1; fi
+    local vfail=0 nfail=0
+    CERT_RESULT="" ST_VLESS="没有完成" ST_NOWHERE="未执行"
+    if kv_get "$DOMAIN_CONF" SYNC_VLESS_DONE >/dev/null; then
+        ST_VLESS="已改域名并重装，已启用"; echo "  [跳过] vless 上次已经同步完成"
+    elif rotate_vless_host "$nd" && rotate_vless_finish; then ST_VLESS="已改域名并重装，已启用"; vless_ok_notify; else vfail=1; fi
+    if nw_check; then
+        issue_cert_soft "$nd"
+        if rotate_nowhere_host "$nd" && rotate_nowhere_finish; then ST_NOWHERE="已改域名并重装（启动需几分钟）"; else ST_NOWHERE="没有完成"; nfail=1; fi
+    else
+        ST_NOWHERE="已跳过（$NW_WHY）"; echo "  [跳过] nowhere: $NW_WHY"
+    fi
     if (( vfail || nfail )); then
-        err "节点同步这次仍没完成（vless: $vst；nowhere: $nst），下次运行会再试"
-        tg_send "⚠️ $(tg_name) 线路补同步没有全部完成，请登录服务器查看。"
+        err "节点同步这次仍没完成（vless: $ST_VLESS；nowhere: $ST_NOWHERE），下次运行会再试"
+        tg_notify_rotate fail
         return 1
     fi
     kv_del "$DOMAIN_CONF" SYNC_PENDING
+    kv_del "$DOMAIN_CONF" SYNC_VLESS_DONE
     echo "  [通过] 节点同步完成"
-    tg_send "$(tg_name) 线路节点同步已完成，请在代理工具客户端更新订阅后使用。"
 }
 
 # 换域名主流程。参数: 要使用的新 IP（IPv4）
@@ -1948,6 +2186,7 @@ rotate_core() {
     save_domain "$nd" || { rotate_stop "记录新域名失败"; return 1; }
     kv_set "$DOMAIN_CONF" OLD_DOMAIN "$ROT_OLD" 644
     kv_set "$DOMAIN_CONF" SYNC_PENDING 1 644
+    kv_del "$DOMAIN_CONF" SYNC_VLESS_DONE
     kv_del "$DOMAIN_CONF" PENDING_DOMAIN
     ROT_RECORDED=1 ROT_DEL_PENDING=1
     trap 'rotate_on_exit' EXIT
@@ -1956,38 +2195,48 @@ rotate_core() {
     ROT_STEP="2/7 修改出口 IP"
     set_outbound_ip "$new_ip" noask || echo "${R}[提示] 出口 IP 没有设置成功，继续后面的步骤${N}"
 
-    # vless 不需要证书，先同步；之后处理证书（目录里已有有效泛域名证书就不再申请）；最后同步 nowhere。两边互不阻塞，任何一边失败都会继续另一边
+    # 先同步 vless（不需要证书），vless 一启用就推送"修复成功"，不等后面的步骤。
+    # nowhere 是可选的: 记录了并且能找到节点 ID 才处理（证书 + 改域名 + 重装）；否则跳过，手动运行时再问要不要申请证书。两边互不阻塞
     local vfail=0 nfail=0
     ROT_STEP="3/7 vless: 修改节点域名、重装 xboard-node、确保启用"
     if rotate_vless_host "$nd"; then
         ST_VLESS="已改域名，待重装"
-        if rotate_vless_finish; then ST_VLESS="已改域名并重装，已启用"; else ST_VLESS="重装或启用失败"; vfail=1; fi
+        if rotate_vless_finish; then ST_VLESS="已改域名并重装，已启用"; vless_ok_notify; else ST_VLESS="重装或启用失败"; vfail=1; fi
     else
         ST_VLESS="改域名失败"; vfail=1
     fi
 
-    ROT_STEP="4/7 泛域名证书"
-    issue_cert_soft "$nd"
-
-    ROT_STEP="5/7 nowhere: 修改节点域名、重装 nowhere-agent"
-    if rotate_nowhere_host "$nd"; then
-        ST_NOWHERE="已改域名，待重装"
-        if rotate_nowhere_finish; then ST_NOWHERE="已改域名并重装（启动需几分钟）"; else ST_NOWHERE="重装失败"; nfail=1; fi
+    if nw_check; then
+        ROT_STEP="4/7 证书"
+        issue_cert_soft "$nd"
+        ROT_STEP="5/7 nowhere: 修改节点域名、重装 nowhere-agent"
+        if rotate_nowhere_host "$nd"; then
+            ST_NOWHERE="已改域名，待重装"
+            if rotate_nowhere_finish; then ST_NOWHERE="已改域名并重装（启动需几分钟）"; else ST_NOWHERE="重装失败"; nfail=1; fi
+        else
+            ST_NOWHERE="改域名失败"; nfail=1
+        fi
     else
-        ST_NOWHERE="改域名失败"; nfail=1
+        ST_NOWHERE="已跳过（$NW_WHY）"
+        echo "  [跳过] nowhere: $NW_WHY"
+        if (( ROT_INTERACTIVE )) && confirm "是否为新域名 $nd 申请证书？（目录里已有覆盖它的证书会直接使用）"; then
+            ROT_STEP="4/7 证书"
+            issue_cert_soft "$nd"
+        fi
     fi
     if (( vfail || nfail )); then
         rotate_stop "节点同步没有全部完成（vless: $ST_VLESS；nowhere: $ST_NOWHERE）"; return 1
     fi
 
     kv_del "$DOMAIN_CONF" SYNC_PENDING
+    kv_del "$DOMAIN_CONF" SYNC_VLESS_DONE
     ROT_STEP="7/7 删除旧域名解析"
     rotate_finalize
     echo
     echo "${G}换域名完成${N}: $ROT_OLD -> ${G}${nd}${N}（IP ${G}${new_ip}${N}）"
-    echo "提示: 用户需要刷新订阅才能拿到新域名；nowhere 节点启动需要几分钟。"
+    echo "提示: 用户需要刷新订阅才能拿到新域名。"
+    [[ $ST_NOWHERE == 已改* ]] && echo "nowhere 节点启动需要几分钟。"
     trap - EXIT INT TERM HUP
-    tg_notify_rotate ok
 }
 
 # 手动换域名（菜单 9 / -rotate）: 测速选最优 IP，然后走换域名流程。参数: yes = 不再确认
@@ -2025,8 +2274,9 @@ rotate_manual() {
     new_ip=${IPS[$pick]}
     echo "新域名将使用: ${G}${new_ip}${N}  (${bestn}/${total} 通)"
     if [[ $yes != yes ]]; then
-        confirm "确认换域名？（新增随机子域名 → 泛域名证书 → 改 vless 和 nowhere 节点并重装 → 最后删除旧域名 $domain）" || { echo "已取消"; return 0; }
+        confirm "确认换域名？（新增随机子域名 → 改 vless 节点并重装 → 有 nowhere 时一并处理 → 最后删除旧域名 $domain）" || { echo "已取消"; return 0; }
     fi
+    ROT_INTERACTIVE=0; [[ $yes == yes ]] || ROT_INTERACTIVE=1
     ROT_REASON="手动换域名" ROT_OLD_IP=$old_ip
     rotate_core "$new_ip"
 }
@@ -2054,10 +2304,11 @@ while true; do
     echo "6. 修改出口IP"
     echo "7. Xboard 一键添加服务器和节点（复制节点 $XB_TEMPLATE_ID）"
     echo "8. 检测是否被屏蔽，被屏蔽则自动换域名（无需确认；也可用 bash cf-ip.sh -auto）"
-    echo "9. 换域名（新随机子域名 + 泛域名证书 + 改 vless / nowhere 节点并重装 + 删旧域名；也可用 bash cf-ip.sh -rotate）"
+    echo "9. 换域名（新随机子域名 + 改 vless 节点并重装 + 有 nowhere 时一并处理 + 删旧域名；也可用 bash cf-ip.sh -rotate）"
     echo "10. Telegram 推送设置（换域名结果、所有 IP 都不通时推送到你的机器人）"
+    echo "11. 添加服务器 IP（服务商给的 IP，提示输入即可添加，可连续添加多个，开机自动恢复）"
     echo "0. 退出"
-    read -rp "请选择 [0-10]: " choice || exit 0
+    read -rp "请选择 [0-11]: " choice || exit 0
     echo
     case $choice in
         1) enable_bbr ;;
@@ -2070,6 +2321,7 @@ while true; do
         8) auto_change ;;
         9) rotate_manual ;;
         10) tg_menu ;;
+        11) extra_menu ;;
         0) exit 0 ;;
         *) echo "输入无效，请重新选择"; continue ;;
     esac
