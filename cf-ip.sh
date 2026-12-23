@@ -1663,10 +1663,64 @@ tg_menu() {
 # ---------- 11. 添加服务器 IP（服务商额外给的 IP，/32，开机自动恢复）----------
 EXTRA_UNIT=${EXTRA_UNIT:-/etc/systemd/system/add-extra-ips.service}
 
-# 已配置的额外 IP，每行: IP 网卡（读自 add-extra-ips.service，所以手工配置过的也认）
+EXTRA_UNIT_DIR=${EXTRA_UNIT_DIR:-${EXTRA_UNIT%/*}}
+
+# 读一个服务文件里的 "ip addr add/replace IP[/掩码] dev 网卡"，每行输出: IP 网卡（掩码可有可无，add 或 replace 都认）
+unit_addrs() {
+    awk '/^ExecStart=/ && match($0,/addr[ \t]+(add|replace)[ \t]+[0-9.]+(\/[0-9]+)?[ \t]+dev[ \t]+[^ \t]+/) {
+        split(substr($0,RSTART,RLENGTH),a," "); ip=a[3]; sub(/\/.*/,"",ip); print ip, a[5]}' "$1"
+}
+
+# add-extra-ips.service 里的额外 IP，每行: IP 网卡（本脚本添加 IP 时就写这个服务）
 extra_list() {
-    [[ -f $EXTRA_UNIT ]] || return 0
-    sed -nE 's/^ExecStart=.* addr (replace|add) ([0-9.]+)\/32 dev ([^ ]+).*/\2 \3/p' "$EXTRA_UNIT"
+    [[ -f $EXTRA_UNIT ]] && unit_addrs "$EXTRA_UNIT"
+    return 0
+}
+
+# 所有 systemd 服务文件里配置的 IP（包括别的脚本、手工建的 add-ip-xxx.service），每行: IP 网卡 服务文件
+all_unit_addrs() {
+    local f line
+    for f in "$EXTRA_UNIT_DIR"/*.service; do
+        [[ -f $f ]] || continue
+        while read -r line; do [[ -n $line ]] && echo "$line $f"; done < <(unit_addrs "$f")
+    done
+}
+
+# 网卡上现有的全局 IPv4，每行: IP 网卡 掩码 dynamic|static
+live_addrs() {
+    ip -4 -o addr show | awk '{for(i=1;i<NF;i++) if($i=="inet"){split($(i+1),a,"/"); print a[1], $2, a[2], (index($0," dynamic")?"dynamic":"static")}}'
+}
+
+# 汇总网卡上的 IP 和各服务里的 IP，类别 E_KIND: sys=系统自带（动态获取或不是 /32，不可删除） unit=开机自动恢复 temp=仅当前有效 off=服务里有但现在不在网卡上
+E_IP=() E_DEV=() E_MASK=() E_KIND=() E_UNIT=()
+extra_collect() {
+    local ip dev mask typ u
+    declare -A uf=() seen=()
+    E_IP=() E_DEV=() E_MASK=() E_KIND=() E_UNIT=()
+    while read -r ip dev u; do
+        [[ -n $ip ]] && uf[$ip]=${uf[$ip]:+${uf[$ip]},}${u##*/}
+    done < <(all_unit_addrs)
+    while read -r ip dev mask typ; do
+        [[ -n $ip && $ip != 127.* ]] || continue
+        seen[$ip]=1
+        E_IP+=("$ip"); E_DEV+=("$dev"); E_MASK+=("$mask")
+        if [[ -n ${uf[$ip]:-} ]]; then E_KIND+=(unit); E_UNIT+=("${uf[$ip]}")
+        elif [[ $typ == dynamic || $mask != 32 ]]; then E_KIND+=(sys); E_UNIT+=("")
+        else E_KIND+=(temp); E_UNIT+=(""); fi
+    done < <(live_addrs)
+    for ip in "${!uf[@]}"; do
+        [[ -n ${seen[$ip]:-} ]] && continue
+        E_IP+=("$ip"); E_DEV+=("?"); E_MASK+=(32); E_KIND+=(off); E_UNIT+=("${uf[$ip]}")
+    done
+}
+
+extra_kind_text() {
+    case $1 in
+        sys)  echo "系统自带（不可删除）" ;;
+        unit) echo "开机自动恢复（服务 $2）" ;;
+        temp) echo "${R}仅当前有效（重启会丢）${N}" ;;
+        off)  echo "${R}服务里有，但现在不在网卡上${N}（服务 $2）" ;;
+    esac
 }
 
 # 按列表重写服务文件并设为开机自启。参数: 若干 "IP 网卡"。列表为空则停用并删除服务
@@ -1729,46 +1783,75 @@ extra_add() {
 }
 
 extra_show() {
-    local n=0 ip dev st
-    while read -r ip dev; do
-        [[ -n $ip ]] || continue
-        n=$((n+1))
-        if ip -4 -o addr show | grep -qE "inet ${ip//./\\.}/"; then st="在线"; else st="${R}不在网卡上${N}"; fi
-        echo "$n. $ip  网卡 $dev  $st"
-    done < <(extra_list)
-    (( n )) || echo "还没有通过脚本或 add-extra-ips 服务添加过额外 IP"
+    local i
+    extra_collect
+    (( ${#E_IP[@]} )) || { echo "没有读到任何 IP"; return 0; }
+    for i in "${!E_IP[@]}"; do
+        echo "$((i+1)). ${E_IP[$i]}/${E_MASK[$i]}  网卡 ${E_DEV[$i]}  $(extra_kind_text "${E_KIND[$i]}" "${E_UNIT[$i]}")"
+    done
+}
+
+# 从各服务文件里去掉某个 IP 的 ip addr 行；没有 ExecStart 剩下就停用并删除这个服务。参数: IP 服务文件名
+unit_forget_ip() {
+    local ip=$1 name=$2 f
+    f=$EXTRA_UNIT_DIR/$name
+    [[ -f $f ]] || return 0
+    sed -i -E "/^Exec(Start|Stop)=.*addr[[:space:]]+(add|replace|del)[[:space:]]+${ip//./\\.}(\/[0-9]+)?([[:space:]]|\$)/d" "$f"
+    if ! grep -q '^ExecStart=' "$f"; then
+        systemctl disable --now "$name" >/dev/null 2>&1
+        rm -f "$f"
+    fi
+    systemctl daemon-reload >/dev/null 2>&1
 }
 
 extra_del() {
-    local items=() line sel i ip dev keep=() src del n
-    while read -r line; do [[ -n $line ]] && items+=("$line"); done < <(extra_list)
-    (( ${#items[@]} )) || { echo "没有可删除的额外 IP"; return 0; }
-    for i in "${!items[@]}"; do echo "$((i+1)). ${items[$i]}"; done
+    local sel n i ip src ssh_ip del=() u
+    extra_collect
+    (( ${#E_IP[@]} )) || { echo "没有读到任何 IP"; return 0; }
+    extra_show
+    echo "（系统自带的 IP 不能删除）"
     read -rp "请输入要删除的序号（多个用空格分隔，回车取消）: " sel
     [[ -n $sel ]] || { echo "已取消"; return 0; }
     src=$(current_src); [[ -f $SRC_CONF ]] && src+=" $(sed -n 's/^IP=//p' "$SRC_CONF" | tr -d '"')"
-    del=()
+    ssh_ip=$(awk '{print $3}' <<<"${SSH_CONNECTION:-}")
     for n in $sel; do
-        [[ $n =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#items[@]} )) || { echo "序号 $n 无效，已忽略"; continue; }
-        read -r ip dev <<<"${items[$((n-1))]}"
-        if [[ " $src " == *" $ip "* ]]; then
-            echo "${R}$ip 正在作为出口 IP 使用，请先用菜单 6 换成别的 IP，再删除它${N}"; continue
-        fi
-        del+=("$((n-1))")
+        [[ $n =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#E_IP[@]} )) || { echo "序号 $n 无效，已忽略"; continue; }
+        i=$((n-1)); ip=${E_IP[$i]}
+        if [[ ${E_KIND[$i]} == sys ]]; then echo "${R}$ip 是系统自带的 IP，不能删除${N}"; continue; fi
+        if [[ " $src " == *" $ip "* ]]; then echo "${R}$ip 正在作为出口 IP 使用，请先用菜单 6 换成别的 IP，再删除它${N}"; continue; fi
+        if [[ -n $ssh_ip && $ip == "$ssh_ip" ]]; then echo "${R}$ip 是你现在 SSH 连接用的 IP，删除会掉线，已跳过${N}"; continue; fi
+        del+=("$i")
     done
     (( ${#del[@]} )) || { echo "没有可删除的"; return 0; }
     confirm "确认删除选中的 ${#del[@]} 个 IP？" || { echo "已取消"; return 0; }
-    for i in "${!items[@]}"; do
-        if [[ " ${del[*]} " == *" $i "* ]]; then
-            read -r ip dev <<<"${items[$i]}"
-            ip addr del "$ip/32" dev "$dev" 2>/dev/null
-            echo "  [通过] 已删除 $ip"
-        else
-            keep+=("${items[$i]}")
+    for i in "${del[@]}"; do
+        ip=${E_IP[$i]}
+        [[ ${E_DEV[$i]} != "?" ]] && ip addr del "$ip/${E_MASK[$i]}" dev "${E_DEV[$i]}" 2>/dev/null
+        if [[ -n ${E_UNIT[$i]} ]]; then
+            for u in ${E_UNIT[$i]//,/ }; do unit_forget_ip "$ip" "$u"; done
         fi
+        echo "  [通过] 已删除 $ip"
     done
-    extra_write "${keep[@]}"
     load_ips
+}
+
+# 把"仅当前有效"的 IP 写进 add-extra-ips.service，重启后自动恢复
+extra_persist() {
+    local i n sel items=() line add=() list=()
+    extra_collect
+    for i in "${!E_IP[@]}"; do [[ ${E_KIND[$i]} == temp ]] && list+=("$i"); done
+    (( ${#list[@]} )) || { echo "没有「仅当前有效」的 IP，不需要处理"; return 0; }
+    for n in "${!list[@]}"; do i=${list[$n]}; echo "$((n+1)). ${E_IP[$i]}  网卡 ${E_DEV[$i]}"; done
+    read -rp "请输入要设为开机自动恢复的序号（多个用空格分隔，all = 全部，回车取消）: " sel
+    [[ -n $sel ]] || { echo "已取消"; return 0; }
+    [[ $sel == all ]] && sel=$(seq 1 ${#list[@]})
+    while read -r line; do [[ -n $line ]] && items+=("$line"); done < <(extra_list)
+    for n in $sel; do
+        [[ $n =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#list[@]} )) || { echo "序号 $n 无效，已忽略"; continue; }
+        i=${list[$((n-1))]}; items+=("${E_IP[$i]} ${E_DEV[$i]}"); add+=("${E_IP[$i]}")
+    done
+    (( ${#add[@]} )) || { echo "没有可处理的"; return 0; }
+    extra_write "${items[@]}" && echo "  [通过] ${add[*]} 已设为开机自动恢复"
 }
 
 extra_menu() {
@@ -1777,14 +1860,16 @@ extra_menu() {
         echo
         echo "添加服务器 IP"
         echo "  1. 添加 IP（可连续添加多个）"
-        echo "  2. 查看已添加的 IP"
-        echo "  3. 删除已添加的 IP"
+        echo "  2. 查看服务器上的 IP（含开机是否自动恢复）"
+        echo "  3. 删除 IP"
+        echo "  4. 把「仅当前有效」的 IP 设为开机自动恢复"
         echo "  0. 返回"
-        read -rp "请选择 [0-3]: " c || return 0
+        read -rp "请选择 [0-4]: " c || return 0
         case $c in
             1) extra_add ;;
             2) extra_show ;;
             3) extra_del ;;
+            4) extra_persist ;;
             0|"") return 0 ;;
             *) echo "输入无效" ;;
         esac
@@ -2178,6 +2263,23 @@ rotate_resume_pending() {
     echo "  [通过] 节点同步完成"
 }
 
+# 换域名时的出口 IP: 现在用的出口 IP 还在本机上就不改（要改用菜单 6）；它已经不在本机了（或读不到），才改成新 IP
+rotate_outbound() {
+    local new_ip=$1 cfg cur
+    load_ips
+    cfg=""; [[ -f $SRC_CONF ]] && cfg=$(sed -n 's/^IP=//p' "$SRC_CONF" | tr -d '"' | head -1)
+    cur=$(current_src)
+    if [[ -n $cfg ]] && ! in_list "$cfg" "${IPS[@]}"; then
+        echo "设置的出口 IP $cfg 已经不在本机上，改为新 IP $new_ip"
+    elif [[ -z $cur ]] || ! in_list "$cur" "${IPS[@]}"; then
+        echo "读不到当前出口 IP（或它已不在本机上），改为新 IP $new_ip"
+    else
+        echo "  [通过] 当前出口 IP ${cfg:-$cur} 仍在使用，不修改出口 IP（需要改请用菜单 6）"
+        return 0
+    fi
+    set_outbound_ip "$new_ip" noask || echo "${R}[提示] 出口 IP 没有设置成功，继续后面的步骤${N}"
+}
+
 # 换域名主流程。参数: 要使用的新 IP（IPv4）
 rotate_core() {
     local new_ip=$1 domain zone_id="" records=() records_json body nd="" p i chk="" pend rid cur_ip
@@ -2234,8 +2336,8 @@ rotate_core() {
     trap 'rotate_on_exit' EXIT
     trap 'rotate_interrupted' INT TERM HUP
 
-    ROT_STEP="2/7 修改出口 IP"
-    set_outbound_ip "$new_ip" noask || echo "${R}[提示] 出口 IP 没有设置成功，继续后面的步骤${N}"
+    ROT_STEP="2/7 出口 IP"
+    rotate_outbound "$new_ip"
 
     # 先同步 vless（不需要证书），vless 一启用就推送"修复成功"，不等后面的步骤。
     # nowhere 是可选的: 记录了并且能找到节点 ID 才处理（证书 + 改域名 + 重装）；否则跳过，手动运行时再问要不要申请证书。两边互不阻塞
