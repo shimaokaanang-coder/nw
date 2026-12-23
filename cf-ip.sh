@@ -1268,41 +1268,57 @@ xb_hide_node() {
     (( $? == 1 )) || { err "已提交隐藏，但回读时节点 $id 仍是显示状态"; return 1; }
 }
 
+# 记录的 vless 节点 ID 列表（可以绑定多个，逗号或空格分隔），每行一个
+vless_ids() {
+    local v
+    v=$(kv_get "$DOMAIN_CONF" VLESS_NODE_ID) || return 1
+    printf '%s\n' "$v" | sed -E 's/[,，[:space:]]+/\n/g' | grep -E '^[0-9]+$'
+}
+
 # 刷新隐藏状态 HIDE_ST（空 / hidden / admin_opened）。我们隐藏过但节点现在是显示的 = 管理员手动打开了，记为 admin_opened，之后不再隐藏
 HIDE_ST=""
 hide_state_refresh() {
-    local id
+    local id ids=()
     HIDE_ST=$(kv_get "$DOMAIN_CONF" HIDE_STATE) || HIDE_ST=""
     [[ $HIDE_ST == hidden ]] || return 0
-    id=$(kv_get "$DOMAIN_CONF" VLESS_NODE_ID) || return 0
+    mapfile -t ids < <(vless_ids) ; (( ${#ids[@]} )) || return 0
     kv_get "$CRED_FILE" XB_LOGIN >/dev/null || return 0
     xb_login >/dev/null 2>&1 || return 0
-    xb_node_visible "$id"
-    if (( $? == 0 )); then
-        HIDE_ST=admin_opened
-        kv_set "$DOMAIN_CONF" HIDE_STATE admin_opened 644
-        echo "节点 $id 之前被脚本隐藏，现在是显示状态（管理员手动打开了），不会再自动隐藏。"
-    fi
+    for id in "${ids[@]}"; do
+        xb_node_visible "$id"
+        if (( $? == 0 )); then
+            HIDE_ST=admin_opened
+            kv_set "$DOMAIN_CONF" HIDE_STATE admin_opened 644
+            echo "节点 $id 之前被脚本隐藏，现在是显示状态（管理员手动打开了），不会再自动隐藏。"
+            return 0
+        fi
+    done
 }
 
-# 确认没有可用 IP 时调用: 需要的话隐藏节点。节点现在是隐藏的返回 0，否则返回 1
+# 确认没有可用 IP 时调用: 需要的话隐藏所有绑定的 vless 节点。全部都处于隐藏状态返回 0，否则返回 1
 hide_node_if_needed() {
-    local id rc
+    local id rc ids=() bad=0
     hide_state_refresh
     if [[ $HIDE_ST == admin_opened ]]; then echo "管理员手动打开过节点，这次不再自动隐藏。"; return 1; fi
-    id=$(kv_get "$DOMAIN_CONF" VLESS_NODE_ID) || { echo "（没有记录 vless 节点 ID，不隐藏节点）"; return 1; }
+    mapfile -t ids < <(vless_ids)
+    (( ${#ids[@]} )) || { echo "（没有记录 vless 节点 ID，不隐藏节点）"; return 1; }
     kv_get "$CRED_FILE" XB_LOGIN >/dev/null || { echo "（没有记录 Xboard 后台账号，不隐藏节点）"; return 1; }
     xb_login >/dev/null 2>&1 || { echo "${R}[提示] 登录 Xboard 失败，没有隐藏节点${N}"; return 1; }
-    xb_node_visible "$id"; rc=$?
-    case $rc in
-        1) kv_set "$DOMAIN_CONF" HIDE_STATE hidden 644; echo "节点 $id 已经是隐藏状态"; return 0 ;;
-        0) if xb_hide_node "$id"; then
-               kv_set "$DOMAIN_CONF" HIDE_STATE hidden 644
-               echo "  [通过] 没有可用 IP，已在 Xboard 后台隐藏 vless 节点 $id（有可用 IP 后会自动换域名并重新显示）"; return 0
-           fi
-           echo "${R}[提示] 隐藏节点没有成功${N}"; return 1 ;;
-        *) echo "${R}[提示] 读取 Xboard 节点状态失败，没有隐藏节点${N}"; return 1 ;;
-    esac
+    for id in "${ids[@]}"; do
+        xb_node_visible "$id"; rc=$?
+        case $rc in
+            1) echo "节点 $id 已经是隐藏状态" ;;
+            0) if xb_hide_node "$id"; then
+                   echo "  [通过] 没有可用 IP，已在 Xboard 后台隐藏 vless 节点 $id"
+               else
+                   echo "${R}[提示] 隐藏节点 $id 没有成功${N}"; bad=1
+               fi ;;
+            *) echo "${R}[提示] 读取 Xboard 节点 $id 的状态失败，没有隐藏${N}"; bad=1 ;;
+        esac
+    done
+    (( bad == 0 )) || return 1
+    kv_set "$DOMAIN_CONF" HIDE_STATE hidden 644
+    echo "（有可用 IP 后会自动换域名并重新显示）"
 }
 
 # 复测后仍然没有可用 IP: 隐藏节点并推送
@@ -1850,20 +1866,30 @@ rotate_setup() {
 
     if ! kv_get "$DOMAIN_CONF" VLESS_NODE_ID >/dev/null; then
         echo
-        read -rp "请输入 vless 节点 ID（Xboard 里的节点 ID，直接回车跳过）: " v
+        echo "[记录] vless 节点 ID（Xboard 里的节点 ID）。"
+        echo "  可以绑定多个: 用逗号或空格分隔，比如 235,236。同一个域名在不同端口用 socks5 出站的多个节点都填上，"
+        echo "  换域名（以及没有可用 IP 时隐藏节点）会同时处理这几个节点。"
+        read -rp "请输入 vless 节点 ID（可多个，直接回车跳过）: " v
+        v=$(printf '%s' "$v" | tr -d '\r')
         if [[ -n $v ]]; then
-            if [[ ! $v =~ ^[0-9]+$ ]]; then
-                err "节点 ID 必须是数字，没有记录"
-            else
+            local vl=() vi okl=() names="" bad=0
+            mapfile -t vl < <(printf '%s\n' "$v" | sed -E 's/[,，[:space:]]+/\n/g' | grep -v '^$' | awk '!seen[$0]++')
+            for vi in "${vl[@]}"; do [[ $vi =~ ^[0-9]+$ ]] || { err "节点 ID 必须是数字（$vi），没有记录"; bad=1; }; done
+            if (( ! bad )); then
                 if [[ -n $XB_AUTH ]] || { kv_get "$CRED_FILE" XB_LOGIN >/dev/null && xb_login; }; then
                     if xb_call GET "/api/v2/$XB_PATH/server/manage/getNodes"; then
-                        nm=$(jq -r --argjson id "$v" '.data[]? | select(.id==$id) | "\(.name)（\(.type)，\(.host)）"' <<<"$XB_RES")
-                        [[ -n $nm ]] || { err "Xboard 里没有 ID 为 $v 的节点，没有记录"; v=""; }
-                    else v=""; fi
+                        for vi in "${vl[@]}"; do
+                            nm=$(jq -r --argjson id "$vi" '.data[]? | select(.id==$id) | "\(.name)（\(.type)，\(.host)）"' <<<"$XB_RES")
+                            if [[ -n $nm ]]; then names+=$'\n'"  $vi  $nm"; else err "Xboard 里没有 ID 为 $vi 的节点，没有记录"; bad=1; fi
+                        done
+                    else bad=1; fi
                 else
                     echo "（还没有记录后台账号，暂时无法校验，先记录）"
                 fi
-                [[ -n $v ]] && kv_set "$DOMAIN_CONF" VLESS_NODE_ID "$v" 644 && echo "已记录 vless 节点 ID: $v ${nm}"
+            fi
+            if (( ! bad )); then
+                v=$(printf '%s\n' "${vl[@]}" | awk '!seen[$0]++' | paste -sd, -)
+                kv_set "$DOMAIN_CONF" VLESS_NODE_ID "$v" 644 && echo "已记录 vless 节点 ID: $v$names"
             fi
         fi
     fi
@@ -1976,36 +2002,52 @@ xb_enable_node() {
     fi
 }
 
-# vless 节点第一步: 只改 host，其余字段原样保存，回读核对。不重装。参数: 新域名。结果: ROT_VMID（节点所在服务器）
-ROT_VMID="" ROT_VID=""
+# vless 节点第一步: 只改 host，其余字段原样保存，回读核对。不重装。参数: 新域名。可绑定多个节点，逐个处理，一个失败不影响其他。
+# 结果: ROT_VIDS（改成功的节点）、ROT_VMIDS（它们所在的服务器，去重）、ROT_VFAIL（失败的节点数）
+ROT_VIDS=() ROT_VMIDS=() ROT_VFAIL=0
 rotate_vless_host() {
-    local host=$1 id api2 node payload after
-    id=$(kv_get "$DOMAIN_CONF" VLESS_NODE_ID) || { err "没有记录 vless 节点 ID"; return 1; }
+    local host=$1 id ids=() api2 node payload after mid
+    ROT_VIDS=() ROT_VMIDS=() ROT_VFAIL=0
+    mapfile -t ids < <(vless_ids)
+    (( ${#ids[@]} )) || { err "没有记录 vless 节点 ID"; return 1; }
     xb_login || return 1
     api2="/api/v2/$XB_PATH/server"
-    xb_call GET "$api2/manage/getNodes" || return 1
-    node=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$XB_RES")
-    [[ -n $node ]] || { err "Xboard 里没有 ID 为 $id 的 vless 节点"; return 1; }
-    ROT_VMID=$(jq -r '.machine_id // empty' <<<"$node"); ROT_VID=$id
-    [[ $ROT_VMID =~ ^[0-9]+$ && $ROT_VMID != 0 ]] || { err "vless 节点 $id 没有绑定服务器，无法重装 xboard-node"; return 1; }
-    echo "vless 节点 $id: $(jq -r '"\(.name)（\(.type)，\(.host):\(.port)）"' <<<"$node") -> 域名改为 $host"
-    payload=$(xb_payload "$node" "$host")
-    xb_call POST "$api2/manage/save" "$payload" || return 1
-    xb_call GET "$api2/manage/getNodes" || return 1
-    after=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$XB_RES")
-    [[ -n $after ]] || { err "保存后读不到 vless 节点 $id，请到后台核对"; return 1; }
-    if [[ $(jq -r '.host' <<<"$after") != "$host" ]]; then err "自查失败：vless 节点的域名没有变成 $host"; return 1; fi
-    if [[ $(jq -S -c '{type,name,machine_id,port,server_port}' <<<"$node") != $(jq -S -c '{type,name,machine_id,port,server_port}' <<<"$after") ]]; then
-        echo "  ${R}[提示] vless 节点保存后除域名外的主要字段有变化，请到后台核对${N}"
-    fi
-    echo "  [通过] vless 节点 $id 的域名已改为 $host，其余设置未变"
+    for id in "${ids[@]}"; do
+        xb_call GET "$api2/manage/getNodes" || { ROT_VFAIL=$((ROT_VFAIL+1)); continue; }
+        node=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$XB_RES")
+        [[ -n $node ]] || { err "Xboard 里没有 ID 为 $id 的 vless 节点"; ROT_VFAIL=$((ROT_VFAIL+1)); continue; }
+        mid=$(jq -r '.machine_id // empty' <<<"$node")
+        [[ $mid =~ ^[0-9]+$ && $mid != 0 ]] || { err "vless 节点 $id 没有绑定服务器，无法重装 xboard-node"; ROT_VFAIL=$((ROT_VFAIL+1)); continue; }
+        echo "vless 节点 $id: $(jq -r '"\(.name)（\(.type)，\(.host):\(.port)）"' <<<"$node") -> 域名改为 $host"
+        payload=$(xb_payload "$node" "$host")
+        xb_call POST "$api2/manage/save" "$payload" || { ROT_VFAIL=$((ROT_VFAIL+1)); continue; }
+        xb_call GET "$api2/manage/getNodes" || { ROT_VFAIL=$((ROT_VFAIL+1)); continue; }
+        after=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$XB_RES")
+        [[ -n $after ]] || { err "保存后读不到 vless 节点 $id，请到后台核对"; ROT_VFAIL=$((ROT_VFAIL+1)); continue; }
+        if [[ $(jq -r '.host' <<<"$after") != "$host" ]]; then err "自查失败：vless 节点 $id 的域名没有变成 $host"; ROT_VFAIL=$((ROT_VFAIL+1)); continue; fi
+        if [[ $(jq -S -c '{type,name,machine_id,port,server_port}' <<<"$node") != $(jq -S -c '{type,name,machine_id,port,server_port}' <<<"$after") ]]; then
+            echo "  ${R}[提示] vless 节点 $id 保存后除域名外的主要字段有变化，请到后台核对${N}"
+        fi
+        echo "  [通过] vless 节点 $id 的域名已改为 $host，其余设置未变"
+        ROT_VIDS+=("$id")
+        [[ " ${ROT_VMIDS[*]} " == *" $mid "* ]] || ROT_VMIDS+=("$mid")
+    done
+    (( ${#ROT_VIDS[@]} )) || return 1
+    (( ROT_VFAIL == 0 )) || echo "${R}[提示] 有 $ROT_VFAIL 个 vless 节点没处理成功，会继续处理成功的，最后整体算未完成（下次运行会再试）${N}"
+    return 0
 }
 
-# vless 节点第二步: 重装 xboard-node，并确保节点是启用状态
+# vless 节点第二步: 每台服务器只重装一次 xboard-node（几个节点在同一台服务器上就只装一次），并确保这些节点都是启用状态。有任何失败返回 1
 rotate_vless_finish() {
+    local mid id bad=0
     xb_login || return 1
-    xb_reinstall_machine "/api/v2/$XB_PATH/server" "$ROT_VMID" || return 1
-    xb_enable_node "$ROT_VID"
+    for mid in "${ROT_VMIDS[@]}"; do
+        xb_reinstall_machine "/api/v2/$XB_PATH/server" "$mid" || bad=1
+    done
+    for id in "${ROT_VIDS[@]}"; do
+        xb_enable_node "$id" || bad=1
+    done
+    (( bad == 0 && ROT_VFAIL == 0 ))
 }
 
 # nowhere 节点第一步: 只改 host，回读核对域名。不重装。参数: 新域名
