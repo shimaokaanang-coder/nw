@@ -2425,6 +2425,423 @@ rotate_manual() {
     rotate_core "$new_ip"
 }
 
+# ---------- 12. 快速中转配置 ----------
+# 中转节点: 同一个域名下，不同端口 + 不同 socks5 出站的多个节点。域名被屏蔽时，只批量换这几个节点的域名。
+# 记录: RELAY_NODE_IDS（节点 ID，逗号分隔）、RELAY_TEMPLATE_ID（中转模板节点，只记一个，必须在 RELAY_NODE_IDS 里）、RELAY_SYNC_PENDING
+# 当前域名 DOMAIN 和菜单 4 共用同一个记录，Xboard 后台账号 XB_LOGIN 和菜单 4 / 7 / 9 共用。
+# 只改节点的域名，不改显示状态（管理员手动关闭的节点不会被打开）。不申请证书、不改出口 IP、不动 nowhere、不推送 Telegram。
+
+relay_ids() {
+    local v
+    v=$(kv_get "$DOMAIN_CONF" RELAY_NODE_IDS) || return 1
+    printf '%s\n' "$v" | sed -E 's/[,，[:space:]]+/\n/g' | grep -E '^[0-9]+$' | awk '!seen[$0]++'
+}
+
+# 保存 ID 列表（参数: 若干 ID；没有参数 = 全部删除）。模板节点不在列表里时一并取消
+relay_ids_save() {
+    local tpl
+    if (( $# == 0 )); then
+        kv_del "$DOMAIN_CONF" RELAY_NODE_IDS; kv_del "$DOMAIN_CONF" RELAY_TEMPLATE_ID; return 0
+    fi
+    kv_set "$DOMAIN_CONF" RELAY_NODE_IDS "$(printf '%s\n' "$@" | awk '!seen[$0]++' | paste -sd, -)" 644 || return 1
+    if tpl=$(kv_get "$DOMAIN_CONF" RELAY_TEMPLATE_ID) && ! in_list "$tpl" "$@"; then
+        kv_del "$DOMAIN_CONF" RELAY_TEMPLATE_ID
+        echo "（中转模板节点 $tpl 已不在记录里，已一并取消）"
+    fi
+}
+
+# 把用户输入的一串 ID 拆成数组 RP（去重，必须全是数字）
+RP=()
+relay_parse() {
+    local x
+    RP=()
+    mapfile -t RP < <(printf '%s' "$1" | tr -d '\r' | sed -E 's/[,，[:space:]]+/\n/g' | grep -v '^$' | awk '!seen[$0]++')
+    (( ${#RP[@]} )) || { err "没有输入节点 ID"; return 1; }
+    for x in "${RP[@]}"; do [[ $x =~ ^[0-9]+$ ]] || { err "节点 ID 必须是数字（$x）"; RP=(); return 1; }; done
+}
+
+# 到后台核对这些 ID 是否存在并显示名称。参数: ID...。有不存在的返回 1；还没有后台账号 / 登录失败时，提示后返回 0（先记录，不校验）
+relay_verify() {
+    local x nm bad=0
+    if ! { kv_get "$CRED_FILE" XB_LOGIN >/dev/null && xb_login; }; then
+        echo "（还没有可用的后台账号，暂时无法核对节点，先记录）"; return 0
+    fi
+    xb_call GET "/api/v2/$XB_PATH/server/manage/getNodes" || return 1
+    for x in "$@"; do
+        nm=$(jq -r --argjson id "$x" '.data[]? | select(.id==$id) | "\(.name)（\(.type)，\(.host):\(.port)）"' <<<"$XB_RES")
+        if [[ -n $nm ]]; then echo "  $x  $nm"; else err "Xboard 里没有 ID 为 $x 的节点"; bad=1; fi
+    done
+    (( bad == 0 ))
+}
+
+relay_header() {
+    local d ids=() tpl n lg
+    d=$(saved_domain) || d="（未记录）"
+    mapfile -t ids < <(relay_ids)
+    tpl=$(kv_get "$DOMAIN_CONF" RELAY_TEMPLATE_ID) || tpl="无"
+    kv_get "$CRED_FILE" XB_LOGIN >/dev/null && lg="已设置" || lg="未设置"
+    echo "当前域名: ${G}${d}${N}   已记录节点: ${#ids[@]} 个${ids[*]:+（${ids[*]}）}   中转模板节点: $tpl   后台账号: $lg"
+    [[ $(kv_get "$DOMAIN_CONF" RELAY_SYNC_PENDING) == 1 ]] && echo "${R}[提示] 上次换域名后，节点域名没有全部同步成功，请用 7 补做。${N}"
+    return 0
+}
+
+# 重启本机 xboard-node 并看端口
+relay_restart() {
+    echo
+    echo "[本机] systemctl restart xboard-node"
+    if systemctl restart xboard-node; then
+        sleep 2
+        echo "[本机] ss -tlnp | grep ':443'"
+        if ss -tlnp 2>/dev/null | grep ':443'; then :; else echo "${R}[提示] 没有看到 443 端口在监听，请检查 xboard-node 是否正常启动${N}"; fi
+    else
+        echo "${R}[提示] xboard-node 重启失败，请登录服务器查看: systemctl status xboard-node${N}"
+    fi
+}
+
+# 把记录的每个节点的域名改成 $1（只改域名，其余字段包括显示状态都保持原样），回读核对。结果: RLY_OK / RLY_FAIL
+RLY_OK=0 RLY_FAIL=0
+relay_sync_hosts() {
+    local host=$1 id ids=() api2 node payload after tpl show
+    local isshow='def b: if type=="boolean" then . elif type=="number" then (. != 0) else (. == "1" or . == "true") end; (.show | b)'
+    RLY_OK=0 RLY_FAIL=0
+    mapfile -t ids < <(relay_ids)
+    tpl=$(kv_get "$DOMAIN_CONF" RELAY_TEMPLATE_ID) || tpl=""
+    xb_login || { RLY_FAIL=${#ids[@]}; return 1; }
+    api2="/api/v2/$XB_PATH/server"
+    for id in "${ids[@]}"; do
+        xb_call GET "$api2/manage/getNodes" || { RLY_FAIL=$((RLY_FAIL+1)); continue; }
+        node=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$XB_RES")
+        [[ -n $node ]] || { err "Xboard 里没有 ID 为 $id 的节点"; RLY_FAIL=$((RLY_FAIL+1)); continue; }
+        if [[ $(jq -r '.host' <<<"$node") != "$host" ]]; then
+            payload=$(xb_payload "$node" "$host")
+            xb_call POST "$api2/manage/save" "$payload" || { RLY_FAIL=$((RLY_FAIL+1)); continue; }
+            xb_call GET "$api2/manage/getNodes" || { RLY_FAIL=$((RLY_FAIL+1)); continue; }
+            after=$(jq -c --argjson id "$id" '.data[]? | select(.id==$id)' <<<"$XB_RES")
+            if [[ -z $after || $(jq -r '.host' <<<"$after") != "$host" ]]; then
+                err "自查失败：节点 $id 的域名没有变成 $host"; RLY_FAIL=$((RLY_FAIL+1)); continue
+            fi
+            echo "  [通过] 节点 $id $(jq -r '"\(.name)（端口 \(.port)）"' <<<"$after") 域名已改为 $host"
+        else
+            after=$node
+            echo "  [通过] 节点 $id $(jq -r '"\(.name)（端口 \(.port)）"' <<<"$after") 域名已经是 $host"
+        fi
+        RLY_OK=$((RLY_OK+1))
+        # 显示状态不改，只提醒
+        if [[ $id == "$tpl" ]]; then
+            echo "         （中转模板节点，显示状态不动）"
+        elif ! jq -e "$isshow" >/dev/null 2>&1 <<<"$after"; then
+            echo "         ${R}[提醒] 这个节点目前是隐藏状态（没有改动它），需要的话请到后台手动打开${N}"
+        fi
+    done
+    (( RLY_FAIL == 0 ))
+}
+
+# 2. 核对节点 ID
+relay_check() {
+    local d ids=() api2 live=() miss=() gone=() x tpl add
+    d=$(saved_domain) || { err "还没有记录当前域名，请先用 3 设置"; return 1; }
+    mapfile -t ids < <(relay_ids)
+    xb_login || return 1
+    xb_call GET "/api/v2/$XB_PATH/server/manage/getNodes" || return 1
+    mapfile -t live < <(jq -r --arg d "${d,,}" '.data[]? | select((.host // "" | ascii_downcase) == $d) | .id' <<<"$XB_RES" | sort -n)
+    echo "当前域名: ${G}${d}${N}"
+    echo "后台使用该域名的节点: ${#live[@]} 个${live[*]:+（${live[*]}）}"
+    echo "已记录的节点:         ${#ids[@]} 个${ids[*]:+（${ids[*]}）}"
+    for x in "${live[@]}"; do in_list "$x" "${ids[@]}" || miss+=("$x"); done
+    for x in "${ids[@]}"; do in_list "$x" "${live[@]}" || gone+=("$x"); done
+    if (( ${#miss[@]} == 0 && ${#gone[@]} == 0 )); then
+        echo "${G}一致${N}"
+    else
+        echo "${R}不一致${N}"
+        for x in "${miss[@]}"; do echo "  后台有、没记录: $x  $(jq -r --argjson id "$x" '.data[]? | select(.id==$id) | "\(.name)（端口 \(.port)）"' <<<"$XB_RES")"; done
+        for x in "${gone[@]}"; do
+            add=$(jq -r --argjson id "$x" '.data[]? | select(.id==$id) | "域名是 \(.host)，不是当前域名"' <<<"$XB_RES")
+            echo "  已记录、但${add:-后台找不到这个节点}: $x"
+        done
+    fi
+    tpl=$(kv_get "$DOMAIN_CONF" RELAY_TEMPLATE_ID) || tpl=""
+    for x in "${ids[@]}"; do
+        [[ $x == "$tpl" ]] && continue
+        xb_node_visible "$x"; (( $? == 1 )) && echo "  ${R}[提醒]${N} 节点 $x 目前是隐藏状态"
+    done
+    if (( ${#miss[@]} )); then
+        echo
+        if confirm "是否把「后台有、没记录」的 ${#miss[@]} 个节点（${miss[*]}）加进记录？"; then
+            relay_ids_save "${ids[@]}" "${miss[@]}" && echo "已记录: $(relay_ids | paste -sd, -)"
+        fi
+    fi
+    if (( ${#gone[@]} )); then
+        echo "（「已记录、但域名不对」的节点没有自动删除；如果是记错了，用 5 修改或删除。域名没同步的，用 7 同步。）"
+    fi
+}
+
+# 3. 当前域名
+relay_domain_menu() {
+    local d new c
+    d=$(saved_domain) && echo "当前记录的域名: ${G}${d}${N}（和菜单 4 是同一个记录；这里只改记录，不动 Cloudflare 解析）" || echo "还没有记录域名"
+    read -rp "输入新的域名（完整域名，回车 = 不修改）: " new
+    new=$(printf '%s' "$new" | tr -d '[:space:]' | tr 'A-Z' 'a-z')
+    [[ -n $new ]] || { echo "未修改"; return 0; }
+    [[ $new =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || { err "域名格式不对"; return 1; }
+    [[ $new == "$d" ]] && { echo "和现在记录的一样，未修改"; return 0; }
+    echo "注意: 菜单 4 / 8 / 9 用的也是这个记录。"
+    confirm "确认把记录的域名改为 $new ？" || { echo "已取消"; return 0; }
+    save_domain "$new"
+}
+
+# 4. 后台地址账户密码
+relay_login_menu() {
+    local s c cur url mail
+    if cur=$(kv_get "$CRED_FILE" XB_LOGIN); then
+        url=${cur%%!*}; mail=${cur#*!}; mail=${mail%%!*}
+        [[ $url =~ ^(https?://[^/]+) ]] && url=${BASH_REMATCH[1]}
+        echo "已记录: 面板 ${url}/****   账号 $mail   （菜单 4 / 7 / 9 共用）"
+    else
+        echo "还没有记录后台账号"
+    fi
+    echo "1. 设置 / 修改（先登录验证，成功才保存）"
+    echo "2. 删除记录"
+    echo "0. 返回"
+    read -rp "请选择 [0-2]: " c
+    case $c in
+        1)
+            echo "格式: 后台地址!邮箱!密码   例如 https://panel.example.com/abcd1234!admin@example.com!密码"
+            read -rsp "输入（不会显示，回车取消）: " s; echo
+            s=${s%$'\r'}
+            [[ -n $s ]] || { echo "已取消"; return 0; }
+            need_tools >/dev/null 2>&1
+            XB_AUTH="" XB_BASE="" XB_PATH=""
+            if xb_login_str "$s"; then
+                kv_set "$CRED_FILE" XB_LOGIN "$s" 600 && echo "已记录后台账号"
+            else
+                echo "没有保存（上面是原因）"
+            fi ;;
+        2)
+            kv_get "$CRED_FILE" XB_LOGIN >/dev/null || { echo "没有记录可删"; return 0; }
+            confirm "确认删除后台账号记录？（菜单 4 / 7 / 9 也会用不了，直到重新设置）" || { echo "已取消"; return 0; }
+            kv_del "$CRED_FILE" XB_LOGIN && XB_AUTH="" XB_BASE="" XB_PATH="" && echo "已删除" ;;
+        *) return 0 ;;
+    esac
+}
+
+# 5. 节点 ID
+relay_ids_menu() {
+    local c s ids=() n i new
+    while true; do
+        mapfile -t ids < <(relay_ids)
+        echo
+        echo "已记录节点 ID: ${ids[*]:-（无）}"
+        echo "1. 新增（可一次输入多个，用英文逗号隔开，例如 301,302,303）"
+        echo "2. 修改某个 ID（输错了）"
+        echo "3. 删除某个 ID"
+        echo "4. 删除全部 ID"
+        echo "0. 返回"
+        read -rp "请选择 [0-4]: " c || return 0
+        case $c in
+            1)
+                read -rp "输入要新增的节点 ID: " s
+                relay_parse "$s" || continue
+                new=()
+                for i in "${RP[@]}"; do in_list "$i" "${ids[@]}" && echo "  $i 已经记录过，跳过" || new+=("$i"); done
+                (( ${#new[@]} )) || { echo "没有需要新增的"; continue; }
+                relay_verify "${new[@]}" || { echo "没有记录"; continue; }
+                relay_ids_save "${ids[@]}" "${new[@]}" && echo "已记录: $(relay_ids | paste -sd, -)" ;;
+            2)
+                (( ${#ids[@]} )) || { echo "还没有记录"; continue; }
+                for i in "${!ids[@]}"; do echo "  $((i+1)). ${ids[$i]}"; done
+                read -rp "修改第几个: " n
+                [[ $n =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#ids[@]} )) || { err "序号不对"; continue; }
+                read -rp "把 ${ids[$((n-1))]} 改成（节点 ID）: " s
+                relay_parse "$s" || continue
+                (( ${#RP[@]} == 1 )) || { err "只能输入一个 ID"; continue; }
+                in_list "${RP[0]}" "${ids[@]}" && [[ ${RP[0]} != "${ids[$((n-1))]}" ]] && { err "${RP[0]} 已经在记录里"; continue; }
+                relay_verify "${RP[0]}" || { echo "没有修改"; continue; }
+                local old=${ids[$((n-1))]} tpl
+                ids[$((n-1))]=${RP[0]}
+                if tpl=$(kv_get "$DOMAIN_CONF" RELAY_TEMPLATE_ID) && [[ $tpl == "$old" ]]; then
+                    kv_set "$DOMAIN_CONF" RELAY_TEMPLATE_ID "${RP[0]}" 644 && echo "（中转模板节点也跟着改成 ${RP[0]}）"
+                fi
+                relay_ids_save "${ids[@]}" && echo "已修改: $old -> ${RP[0]}   现在: $(relay_ids | paste -sd, -)" ;;
+            3)
+                (( ${#ids[@]} )) || { echo "还没有记录"; continue; }
+                for i in "${!ids[@]}"; do echo "  $((i+1)). ${ids[$i]}"; done
+                read -rp "删除第几个: " n
+                [[ $n =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#ids[@]} )) || { err "序号不对"; continue; }
+                s=${ids[$((n-1))]}
+                confirm "确认从记录里删除节点 $s ？（只删记录，不动后台的节点）" || { echo "已取消"; continue; }
+                unset "ids[$((n-1))]"
+                relay_ids_save "${ids[@]}" && echo "已删除 $s   现在: $(relay_ids | paste -sd, - || true)" ;;
+            4)
+                (( ${#ids[@]} )) || { echo "还没有记录"; continue; }
+                confirm "确认删除全部 ${#ids[@]} 个节点 ID 记录？（连中转模板节点记录一起清除，只删记录，不动后台的节点）" || { echo "已取消"; continue; }
+                relay_ids_save && echo "已全部删除" ;;
+            *) return 0 ;;
+        esac
+    done
+}
+
+# 6. 中转模板节点
+relay_template_menu() {
+    local ids=() tpl c n i
+    mapfile -t ids < <(relay_ids)
+    tpl=$(kv_get "$DOMAIN_CONF" RELAY_TEMPLATE_ID) || tpl=""
+    echo "中转模板节点: ${tpl:-（未设置）}"
+    echo "（模板节点是给别的节点复制用的，不需要显示；换域名时只改它的域名，不改显示状态。只能设置一个，且必须是已记录的节点。）"
+    echo "1. 设置 / 修改"
+    echo "2. 取消"
+    echo "0. 返回"
+    read -rp "请选择 [0-2]: " c
+    case $c in
+        1)
+            (( ${#ids[@]} )) || { echo "还没有记录节点 ID，请先用 5 添加"; return 0; }
+            for i in "${!ids[@]}"; do echo "  $((i+1)). ${ids[$i]}"; done
+            read -rp "选哪个（序号）: " n
+            [[ $n =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#ids[@]} )) || { err "序号不对"; return 1; }
+            kv_set "$DOMAIN_CONF" RELAY_TEMPLATE_ID "${ids[$((n-1))]}" 644 && echo "中转模板节点: ${ids[$((n-1))]}" ;;
+        2)
+            [[ -n $tpl ]] || { echo "没有设置"; return 0; }
+            kv_del "$DOMAIN_CONF" RELAY_TEMPLATE_ID && echo "已取消" ;;
+    esac
+}
+
+# 7. 把节点域名同步成当前域名
+relay_sync_menu() {
+    local d ids=()
+    d=$(saved_domain) || { err "还没有记录当前域名"; return 1; }
+    mapfile -t ids < <(relay_ids)
+    (( ${#ids[@]} )) || { err "还没有记录节点 ID"; return 1; }
+    kv_get "$CRED_FILE" XB_LOGIN >/dev/null || { err "还没有记录后台账号"; return 1; }
+    need_tools || return 1
+    confirm "把 ${#ids[@]} 个节点（${ids[*]}）的域名同步为 $d ，然后重启本机 xboard-node？" || { echo "已取消"; return 0; }
+    if relay_sync_hosts "$d"; then
+        kv_del "$DOMAIN_CONF" RELAY_SYNC_PENDING
+        echo "${G}全部同步完成${N}（$RLY_OK 个）"
+    else
+        echo "${R}成功 $RLY_OK 个，失败 $RLY_FAIL 个，请处理后再来一次。${N}"
+    fi
+    relay_restart
+}
+
+# 1. 快速更换中转域名（只需要一次确认）
+relay_fast() {
+    local domain zone_id="" records=() records_json row i ip total=${#PROBES[@]}
+    local OKC=() bestn=-1 pick=-1 def4 old_ip="" new_ip old d p nd="" body chk ids=() x others=()
+    need_tools || return 1
+    d=$(saved_domain) || { err "还没有记录当前域名，请先用 3 设置"; return 1; }
+    mapfile -t ids < <(relay_ids)
+    (( ${#ids[@]} )) || { err "还没有记录节点 ID，请先用 5 添加"; return 1; }
+    kv_get "$CRED_FILE" XB_LOGIN >/dev/null || { err "还没有记录后台账号，请先用 4 设置"; return 1; }
+    load_ips
+    (( ${#IPS[@]} )) || { err "未检测到 IP 地址"; return 1; }
+    [[ -z $EMAIL ]] && EMAIL=${CF_EMAIL:-}
+    [[ -z $KEY ]] && KEY=${CF_KEY:-}
+    login || return 1
+    xb_login || return 1
+    domain=$d
+    find_zone || return 1
+    get_records || return 1
+    cleanup_old_domain
+    for row in "${records[@]}"; do [[ $row == *" A "* ]] && { read -r _ _ old_ip _ <<<"$row"; break; }; done
+    echo "当前域名: ${G}${d}${N}   当前解析: ${old_ip:-（没有 A 记录）}"
+    echo "正在测试各 IPv4 到三网节点的连通性（约 10 秒）..."
+    probe_counts || return 1
+    def4=$(ip -4 route get 114.114.114.114 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}')
+    echo
+    for i in "${!IPS[@]}"; do
+        ip=${IPS[$i]}; [[ $ip == *:* ]] && continue
+        echo "$((i+1)). ${NICS[$i]}  $ip  ${OKC[$i]}/${total} 通$([[ $ip == "$old_ip" ]] && echo "  (当前解析)")"
+    done
+    echo
+    if ! pick_best; then
+        echo "${R}[提示] 没有可用的连通 IP：所有 IPv4 到三网节点都不通。没有做任何改动（旧域名解析还在）。${N}"; return 2
+    fi
+    new_ip=${IPS[$pick]}
+    # 菜单 4 绑定的 vless 节点如果也用这个域名、但不在中转记录里，换域名后它们会留在旧域名上
+    if mapfile -t x < <(vless_ids) && (( ${#x[@]} )); then
+        for i in "${x[@]}"; do in_list "$i" "${ids[@]}" || others+=("$i"); done
+    fi
+    echo "将要执行:"
+    echo "  1. 马上删除 Cloudflare 上 $d 的全部解析"
+    echo "  2. 在 $(cert_base "$d") 下生成随机子域名，A 记录指向 ${G}${new_ip}${N}（${bestn}/${total} 通）"
+    echo "  3. 到后台把 ${#ids[@]} 个节点（${ids[*]}）的域名改成新域名（只改域名，不改显示状态）"
+    echo "  4. 本机 systemctl restart xboard-node，并查看 443 端口"
+    if (( ${#others[@]} )); then
+        echo "${R}  [注意] 菜单 4 绑定的节点 ${others[*]} 不在中转记录里；如果它们也用 $d ，换域名后会留在旧域名上。需要的话先用 5 添加。${N}"
+    fi
+    confirm "确认开始？" || { echo "已取消"; return 0; }
+
+    # 先建新域名（建成才删旧的，这样建不成时旧域名还在），然后马上删旧域名
+    old=$d p=$(cert_base "$old")
+    for i in 1 2 3 4 5 6 7 8; do
+        nd=$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 6).$p
+        domain=$nd
+        find_zone || return 1
+        get_records || return 1
+        (( ${#records[@]} == 0 )) && break
+        nd=""
+    done
+    [[ -n $nd ]] || { err "连续 8 次随机的子域名都已存在，请重试（没有做任何改动）"; return 1; }
+    body=$(jq -n --arg n "$nd" --arg c "$new_ip" '{type:"A", name:$n, content:$c, ttl:1, proxied:false}')
+    api POST "/zones/$zone_id/dns_records" "$body" || { err "新增解析失败，没有做任何改动"; return 1; }
+    get_records || return 1
+    chk=$(printf '%s\n' "${records[@]}" | awk '$2=="A"{print $3; exit}')
+    [[ ${chk,,} == "${new_ip,,}" ]] || { err "自查失败：新域名的 A 记录是 ${chk:-空}，不是 $new_ip（旧域名没有删）"; return 1; }
+    echo "  [通过] 新域名 ${G}${nd}${N} -> ${G}${new_ip}${N}"
+    save_domain "$nd" || { err "记录新域名失败（旧域名没有删）"; return 1; }
+    kv_set "$DOMAIN_CONF" OLD_DOMAIN "$old" 644
+    kv_set "$DOMAIN_CONF" RELAY_SYNC_PENDING 1 644
+    echo "删除旧域名 $old 的解析..."
+    if delete_domain_records "$old"; then
+        kv_del "$DOMAIN_CONF" OLD_DOMAIN
+        acme_forget "$old"
+    else
+        echo "${R}[提示] 旧域名 $old 这次没有删成，下次运行（菜单 8 / 9 / 12-1 / -auto）会自动再删。${N}"
+    fi
+
+    echo
+    echo "[后台] 修改节点域名..."
+    if relay_sync_hosts "$nd"; then
+        kv_del "$DOMAIN_CONF" RELAY_SYNC_PENDING
+        echo "${G}节点域名全部修改完成（$RLY_OK 个）${N}"
+    else
+        echo "${R}节点域名成功 $RLY_OK 个，失败 $RLY_FAIL 个。解析和记录已经换成新域名，失败的请用 7 补做。${N}"
+    fi
+    relay_restart
+    echo
+    echo "${G}中转域名已更换${N}: $old -> ${G}${nd}${N}（IP ${new_ip}）"
+    echo "提示: 用户需要更新订阅才能拿到新域名。"
+}
+
+relay_menu() {
+    local c
+    need_tools || return 1
+    while true; do
+        echo
+        relay_header
+        echo "1. 快速更换中转域名（只需一次确认）"
+        echo "2. 核对节点 ID（后台使用当前域名的节点数 vs 已记录数）"
+        echo "3. 当前域名: 查看 / 修改记录"
+        echo "4. 后台地址账户密码: 设置 / 修改 / 删除"
+        echo "5. 节点 ID: 新增 / 修改 / 删除某个 / 删除全部"
+        echo "6. 中转模板节点: 设置 / 取消"
+        echo "7. 把节点域名同步成当前域名（换域名中途失败时补做）"
+        echo "0. 返回"
+        read -rp "请选择 [0-7]: " c || return 0
+        echo
+        case $c in
+            1) relay_fast ;;
+            2) relay_check ;;
+            3) relay_domain_menu ;;
+            4) relay_login_menu ;;
+            5) relay_ids_menu ;;
+            6) relay_template_menu ;;
+            7) relay_sync_menu ;;
+            0) return 0 ;;
+            *) echo "输入无效" ;;
+        esac
+    done
+}
+
 # 命令行参数: -auto = 自动更换 IP（被封则换域名）后退出；-rotate = 直接换域名（不再确认）后退出
 case ${1:-} in
     -auto|--auto|auto) auto_change; exit $? ;;
@@ -2451,8 +2868,9 @@ while true; do
     echo "9. 换域名（新随机子域名 + 改 vless 节点并重装 + 有 nowhere 时一并处理 + 删旧域名；也可用 bash cf-ip.sh -rotate）"
     echo "10. Telegram 推送设置（换域名结果、所有 IP 都不通时推送到你的机器人）"
     echo "11. 添加服务器 IP（服务商给的 IP，提示输入即可添加，可连续添加多个，开机自动恢复）"
+    echo "12. 快速中转配置（中转节点批量换域名；记录域名 / 后台账号 / 节点 ID / 模板节点）"
     echo "0. 退出"
-    read -rp "请选择 [0-11]: " choice || exit 0
+    read -rp "请选择 [0-12]: " choice || exit 0
     echo
     case $choice in
         1) enable_bbr ;;
@@ -2466,6 +2884,7 @@ while true; do
         9) rotate_manual ;;
         10) tg_menu ;;
         11) extra_menu ;;
+        12) relay_menu ;;
         0) exit 0 ;;
         *) echo "输入无效，请重新选择"; continue ;;
     esac
