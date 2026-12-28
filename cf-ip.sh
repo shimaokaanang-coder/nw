@@ -1031,7 +1031,6 @@ relay_check() {
     while IFS=$'\t' read -r id name port sp host shown; do
         [[ -n $id && ${host,,} == "$d" ]] || continue
         tips=()
-        [[ $sp != - ]] && tips+=("$sp")
         if ! in_list "$id" "${ids[@]}"; then tips+=("${R}没记录${N}")
         elif [[ $id == "$tpl" ]]; then tips+=("模板")
         fi
