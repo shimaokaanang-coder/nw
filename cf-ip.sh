@@ -1011,30 +1011,37 @@ relay_sync_hosts() {
 
 # 2. 核对节点 ID: 逐行列出使用当前域名的节点（ID-名称-端口），再对比记录
 relay_check() {
-    local d ids=() live=() miss=() gone=() x tpl line row id name port shown host
+    local d ids=() live=() miss=() gone=() x tpl line row id name port sp shown host tips=()
     d=$(saved_domain) || { err "还没有记录当前域名，请先用 3 设置"; return 1; }
     mapfile -t ids < <(relay_ids)
     tpl=$(kv_get "$DOMAIN_CONF" RELAY_TEMPLATE_ID) || tpl=""
     xb_login || return 1
     xb_call GET "/api/v2/$XB_PATH/server/manage/getNodes" || return 1
-    # 每行: ID<TAB>名称<TAB>端口<TAB>域名<TAB>显示(1/0)
+    # 每行: ID<TAB>名称<TAB>端口<TAB>服务端口提示<TAB>域名<TAB>显示(1/0)
     local rows
-    rows=$(jq -r '.data[]? | [.id, .name, ((.port|tostring) + (if ((.server_port // .port) != .port) then "（服务端 \(.server_port)）" else "" end)), (.host // ""),
+    rows=$(jq -r '.data[]? | [.id, .name, (.port|tostring), (if ((.server_port // .port) != .port) then "服务端口\(.server_port)" else "-" end), (.host // ""),
         (if (def b: if type=="boolean" then . elif type=="number" then (. != 0) else (. == "1" or . == "true") end; (.show | b)) then 1 else 0 end)] | @tsv' <<<"$XB_RES" | sort -n)
     echo "当前域名: ${G}${d}${N}"
-    while IFS=$'\t' read -r id name port host shown; do
+    while IFS=$'\t' read -r id name port sp host shown; do
         [[ -n $id && ${host,,} == "$d" ]] && live+=("$id")
     done <<<"$rows"
     echo
     echo "使用该域名的节点（${#live[@]} 个）:"
     (( ${#live[@]} )) || echo "（没有）"
-    while IFS=$'\t' read -r id name port host shown; do
+    while IFS=$'\t' read -r id name port sp host shown; do
         [[ -n $id && ${host,,} == "$d" ]] || continue
-        line="$id-$name-$port"
-        if ! in_list "$id" "${ids[@]}"; then line+="${R}（没记录）${N}"
-        elif [[ $id == "$tpl" ]]; then line+="（模板）"
+        tips=()
+        [[ $sp != - ]] && tips+=("$sp")
+        if ! in_list "$id" "${ids[@]}"; then tips+=("${R}没记录${N}")
+        elif [[ $id == "$tpl" ]]; then tips+=("模板")
         fi
-        if [[ $shown != 1 && $id != "$tpl" ]] && in_list "$id" "${ids[@]}"; then line+="${R}（隐藏）${N}"; fi
+        if [[ $shown != 1 && $id != "$tpl" ]] && in_list "$id" "${ids[@]}"; then tips+=("${R}隐藏${N}"); fi
+        line="$id-$port-$name"
+        if (( ${#tips[@]} )); then
+            line+="(${tips[0]}"
+            for x in "${tips[@]:1}"; do line+="，$x"; done
+            line+=")"
+        fi
         echo "$line"
     done <<<"$rows"
     for x in "${live[@]}"; do in_list "$x" "${ids[@]}" || miss+=("$x"); done
@@ -1043,7 +1050,7 @@ relay_check() {
         echo
         echo "已记录、但域名不是当前域名:"
         for x in "${gone[@]}"; do
-            row=$(while IFS=$'\t' read -r id name port host shown; do [[ $id == "$x" ]] && { echo "$id-$name-$port"; break; }; done <<<"$rows")
+            row=$(while IFS=$'\t' read -r id name port sp host shown; do [[ $id == "$x" ]] && { echo "$id-$port-$name"; break; }; done <<<"$rows")
             echo "${R}${row:-$x（后台找不到这个节点）}${N}"
         done
     fi
