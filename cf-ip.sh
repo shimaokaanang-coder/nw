@@ -1020,7 +1020,7 @@ relay_check() {
     # 每行: ID<TAB>名称<TAB>端口<TAB>服务端口提示<TAB>域名<TAB>显示(1/0)
     local rows
     rows=$(jq -r '.data[]? | [.id, .name, (.port|tostring), (if ((.server_port // .port) != .port) then "服务端口\(.server_port)" else "-" end), (.host // ""),
-        (if (def b: if type=="boolean" then . elif type=="number" then (. != 0) else (. == "1" or . == "true") end; (.show | b)) then 1 else 0 end)] | @tsv' <<<"$XB_RES" | sort -n)
+        (if (def b: if type=="boolean" then . elif type=="number" then (. != 0) else (. == "1" or . == "true") end; (.show | b)) then 1 else 0 end)] | @tsv' <<<"$XB_RES" | sort -t$'\t' -k3,3n -k1,1n)
     echo "当前域名: ${G}${d}${N}"
     while IFS=$'\t' read -r id name port sp host shown; do
         [[ -n $id && ${host,,} == "$d" ]] && live+=("$id")
