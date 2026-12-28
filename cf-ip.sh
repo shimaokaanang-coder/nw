@@ -1009,51 +1009,59 @@ relay_sync_hosts() {
     (( RLY_FAIL == 0 ))
 }
 
-# 2. 核对节点 ID: 列出后台所有节点（ID、名称、服务端口、域名、显示状态），再对比记录
+# 2. 核对节点 ID: 逐行列出使用当前域名的节点（ID-名称-端口），再对比记录
 relay_check() {
-    local d ids=() live=() miss=() gone=() x tpl add row id name port host shown mark
+    local d ids=() live=() miss=() gone=() x tpl line row id name port shown host
     d=$(saved_domain) || { err "还没有记录当前域名，请先用 3 设置"; return 1; }
     mapfile -t ids < <(relay_ids)
     tpl=$(kv_get "$DOMAIN_CONF" RELAY_TEMPLATE_ID) || tpl=""
     xb_login || return 1
     xb_call GET "/api/v2/$XB_PATH/server/manage/getNodes" || return 1
-    mapfile -t live < <(jq -r --arg d "${d,,}" '.data[]? | select((.host // "" | ascii_downcase) == $d) | .id' <<<"$XB_RES" | sort -n)
+    # 每行: ID<TAB>名称<TAB>端口<TAB>域名<TAB>显示(1/0)
+    local rows
+    rows=$(jq -r '.data[]? | [.id, .name, ((.port|tostring) + (if ((.server_port // .port) != .port) then "（服务端 \(.server_port)）" else "" end)), (.host // ""),
+        (if (def b: if type=="boolean" then . elif type=="number" then (. != 0) else (. == "1" or . == "true") end; (.show | b)) then 1 else 0 end)] | @tsv' <<<"$XB_RES" | sort -n)
     echo "当前域名: ${G}${d}${N}"
-    echo
-    echo "后台所有节点（共 $(jq '[.data[]?] | length' <<<"$XB_RES") 个）:"
     while IFS=$'\t' read -r id name port host shown; do
-        mark=""
-        in_list "$id" "${ids[@]}" && mark+=" [已记录]"
-        [[ ${host,,} == "$d" ]] && mark+=" [当前域名]"
-        [[ $id == "$tpl" ]] && mark+=" [模板]"
-        if [[ $shown != 1 && $id != "$tpl" ]] && in_list "$id" "${ids[@]}"; then mark+=" ${R}[隐藏]${N}"; elif [[ $shown != 1 ]]; then mark+=" [隐藏]"; fi
-        if in_list "$id" "${ids[@]}" && [[ ${host,,} != "$d" ]]; then mark+=" ${R}[域名不符]${N}"
-        elif [[ ${host,,} == "$d" ]] && ! in_list "$id" "${ids[@]}"; then mark+=" ${R}[没记录]${N}"; fi
-        printf '  %-6s %s  端口 %s  域名 %s%s\n' "$id" "$name" "$port" "$host" "$mark"
-    done < <(jq -r '.data[]? | [.id, .name, ((.port|tostring) + (if ((.server_port // .port) != .port) then "（服务端 \(.server_port)）" else "" end)), (.host // ""), (if (def b: if type=="boolean" then . elif type=="number" then (. != 0) else (. == "1" or . == "true") end; (.show | b)) then 1 else 0 end)] | @tsv' <<<"$XB_RES" | sort -n)
+        [[ -n $id && ${host,,} == "$d" ]] && live+=("$id")
+    done <<<"$rows"
     echo
-    echo "后台使用该域名的节点: ${#live[@]} 个${live[*]:+（${live[*]}）}"
-    echo "已记录的节点:         ${#ids[@]} 个${ids[*]:+（${ids[*]}）}"
+    echo "使用该域名的节点（${#live[@]} 个）:"
+    (( ${#live[@]} )) || echo "（没有）"
+    while IFS=$'\t' read -r id name port host shown; do
+        [[ -n $id && ${host,,} == "$d" ]] || continue
+        line="$id-$name-$port"
+        if ! in_list "$id" "${ids[@]}"; then line+="${R}（没记录）${N}"
+        elif [[ $id == "$tpl" ]]; then line+="（模板）"
+        fi
+        if [[ $shown != 1 && $id != "$tpl" ]] && in_list "$id" "${ids[@]}"; then line+="${R}（隐藏）${N}"; fi
+        echo "$line"
+    done <<<"$rows"
     for x in "${live[@]}"; do in_list "$x" "${ids[@]}" || miss+=("$x"); done
     for x in "${ids[@]}"; do in_list "$x" "${live[@]}" || gone+=("$x"); done
+    if (( ${#gone[@]} )); then
+        echo
+        echo "已记录、但域名不是当前域名:"
+        for x in "${gone[@]}"; do
+            row=$(while IFS=$'\t' read -r id name port host shown; do [[ $id == "$x" ]] && { echo "$id-$name-$port"; break; }; done <<<"$rows")
+            echo "${R}${row:-$x（后台找不到这个节点）}${N}"
+        done
+    fi
+    echo
+    echo "已记录 ${#ids[@]} 个，后台使用该域名 ${#live[@]} 个"
     if (( ${#miss[@]} == 0 && ${#gone[@]} == 0 )); then
         echo "${G}一致${N}"
     else
         echo "${R}不一致${N}"
-        for x in "${miss[@]}"; do echo "  后台有、没记录: $x"; done
-        for x in "${gone[@]}"; do
-            add=$(jq -r --argjson id "$x" '.data[]? | select(.id==$id) | "域名是 \(.host)，不是当前域名"' <<<"$XB_RES")
-            echo "  已记录、但${add:-后台找不到这个节点}: $x"
-        done
     fi
     if (( ${#miss[@]} )); then
         echo
-        if confirm "是否把「后台有、没记录」的 ${#miss[@]} 个节点（${miss[*]}）加进记录？"; then
+        if confirm "是否把「没记录」的 ${#miss[@]} 个节点（${miss[*]}）加进记录？"; then
             relay_ids_save "${ids[@]}" "${miss[@]}" && echo "已记录: $(relay_ids | paste -sd, -)"
         fi
     fi
     if (( ${#gone[@]} )); then
-        echo "（「已记录、但域名不对」的节点没有自动删除；如果是记错了，用 5 修改或删除。域名没同步的，用 7 同步。）"
+        echo "（域名不对的节点没有自动删除；记错了用 5 修改或删除，域名没同步的用 7 同步。）"
     fi
 }
 
