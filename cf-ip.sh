@@ -1074,14 +1074,35 @@ relay_check() {
 # 3. 当前域名
 relay_domain_menu() {
     local d new c
-    d=$(saved_domain) && echo "当前记录的域名: ${G}${d}${N}（和菜单 1 ~ 4 是同一个记录；这里只改记录，不动 Cloudflare 解析）" || echo "还没有记录域名"
-    read -rp "输入新的域名（完整域名，回车 = 不修改）: " new
-    new=$(printf '%s' "$new" | tr -d '[:space:]' | tr 'A-Z' 'a-z')
-    [[ -n $new ]] || { echo "未修改"; return 0; }
-    [[ $new =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || { err "域名格式不对"; return 1; }
-    [[ $new == "$d" ]] && { echo "和现在记录的一样，未修改"; return 0; }
-    confirm "确认把记录的域名改为 $new ？" || { echo "已取消"; return 0; }
-    save_domain "$new"
+    if d=$(saved_domain); then
+        echo "当前记录的域名: ${G}${d}${N}"
+    else
+        d=""; echo "还没有记录域名"
+    fi
+    echo "（和菜单 1 ~ 4 是同一个记录；这里只改本地记录，不动 Cloudflare 解析）"
+    echo "1. 新增 / 修改"
+    echo "2. 删除记录"
+    echo "0. 返回"
+    read -rp "请选择 [0-2]: " c
+    case $c in
+        1)
+            read -rp "输入域名（完整域名，回车 = 取消）: " new
+            new=$(printf '%s' "$new" | tr -d '[:space:]' | tr 'A-Z' 'a-z')
+            [[ -n $new ]] || { echo "未修改"; return 0; }
+            [[ $new =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || { err "域名格式不对"; return 1; }
+            [[ $new == "$d" ]] && { echo "和现在记录的一样，未修改"; return 0; }
+            if [[ -n $d ]]; then
+                confirm "确认把记录的域名由 $d 改为 $new ？" || { echo "已取消"; return 0; }
+            fi
+            save_domain "$new" ;;
+        2)
+            [[ -n $d ]] || { echo "没有记录可删"; return 0; }
+            confirm "确认删除记录的域名 $d ？（只删本地记录，Cloudflare 上的解析不动）" || { echo "已取消"; return 0; }
+            kv_del "$DOMAIN_CONF" DOMAIN
+            if saved_domain >/dev/null; then err "删除失败，请检查 $DOMAIN_CONF"; return 1; fi
+            echo "已删除记录的域名" ;;
+        *) return 0 ;;
+    esac
 }
 
 # 4. 后台地址账户密码
@@ -1307,7 +1328,7 @@ relay_menu() {
         relay_header
         echo "1. 快速更换中转域名（只需一次确认）"
         echo "2. 核对节点 ID（后台使用当前域名的节点数 vs 已记录数）"
-        echo "3. 当前域名: 查看 / 修改记录"
+        echo "3. 当前域名: 新增 / 修改 / 删除记录"
         echo "4. 后台地址账户密码: 设置 / 修改 / 删除"
         echo "5. 节点 ID: 新增 / 修改 / 删除某个 / 删除全部"
         echo "6. 中转模板节点: 设置 / 取消"
